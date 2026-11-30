@@ -17,6 +17,7 @@
 - **Dashboard**: Stats, response rate, trend charts, pipeline and status breakdown
 - **Full timeline**: Every email and status change per application
 - **Manual control**: Add applications, edit status, add notes
+- **Universal Browser Extension**: Sync silent status updates ("Inactive", "Archived", "Not Selected", etc.) directly from **Amazon, Google, Microsoft, Qualcomm, Workday, SmartRecruiters, Greenhouse, Lever, Ashby, iCIMS, LinkedIn**, and any custom portal
 - **Candidate portal checks** (self-hosted only): Reads your status on Workday and SmartRecruiters portals you've signed in to
 
 ## Architecture
@@ -90,6 +91,25 @@ Create a bot with **@BotFather** (`/newbot`) and set `TELEGRAM_BOT_TOKEN`, `TELE
 ## Candidate portal checks (self-hosted only)
 
 Set `ENABLE_PORTAL_CHECKS=true` and run `npx playwright install chromium` in `backend`. In **Settings → Company portals**, click **Log in** next to a portal, sign in yourself in the window that opens, then close it. Only that browser session is kept (in `backend/data/portal-browser`). Never enable this on the hosted server: it would hold other people's portal sessions.
+
+## Universal Browser Extension (Chrome & Edge)
+
+Many employers (Amazon, Google, Microsoft, Qualcomm, Workday employers) move rejected or stagnant applications to **"Inactive"** or **"Archived"** on their portal without ever sending an email. The included browser extension solves this without sharing passwords or triggering bot detection:
+
+1. **Build the extension** (or use the pre-built `extension/dist`):
+   ```bash
+   node extension/build.mjs
+   ```
+2. **Load into your browser**:
+   - Navigate to `chrome://extensions` or `edge://extensions`.
+   - Enable **Developer mode** (toggle in upper right).
+   - Click **Load unpacked** and select the `extension` folder (`c:\TSVV\Job_Trc\extension`).
+3. **Connect to Job Tracker**:
+   - In Job Tracker, go to **Settings → Browser Extension** and click **Generate Token**.
+   - Click the **Job Tracker** icon in your browser toolbar, open **⚙ Settings**, and paste the token and API URL (`http://localhost:3001`).
+4. **Automatic Detection & Sync**:
+   - Whenever you browse any career portal (Workday, Amazon Jobs, Google Careers, Microsoft Action Center, SmartRecruiters, Ashby, Lever, Greenhouse, or any company site), the extension detects your applications and displays a floating pill and popup.
+   - Click **Sync** to automatically update your tracker, notify you of status changes, and record timeline snapshots.
 
 ## Tests
 

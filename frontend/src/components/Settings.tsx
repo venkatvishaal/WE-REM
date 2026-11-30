@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Check, Mail, Bell, Shield, Sliders, RefreshCw, Key, Send } from 'lucide-react';
+import { Check, Mail, Bell, Shield, Sliders, RefreshCw, Key, Send, Puzzle, Copy, Sparkles, Bot, Play } from 'lucide-react';
 import { api, AuthStatus, signInWithGoogle } from '../api/client';
 import CompanyPortals from './CompanyPortals';
 
@@ -49,6 +49,9 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
   const [syncStatus, setSyncStatus] = useState<any>(null);
   const [authStatus, setAuthStatus] = useState<boolean | null>(null);
   const [telegramConnected, setTelegramConnected] = useState(!!auth?.telegramConnected);
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [agentScope, setAgentScope] = useState<'all' | 'unprocessed'>('all');
+  const [agentResult, setAgentResult] = useState<any>(null);
 
   useEffect(() => {
     Promise.all([api.settings.get(), api.monitor.status(), api.auth.status()])
@@ -57,12 +60,26 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
         setSyncStatus(sync);
         setAuthStatus(auth.gmailConnected && !auth.reconnectNeeded);
         setTelegramConnected(auth.telegramConnected);
+        if (s.extension_token) setExtensionToken(s.extension_token);
       })
       .finally(() => setLoading(false));
   }, []);
 
   const setSetting = (key: string, value: string | boolean) => {
     setSettings((prev) => ({ ...prev, [key]: String(value) }));
+  };
+
+  const handleRunAgent = async () => {
+    setAgentRunning(true);
+    setAgentResult(null);
+    try {
+      const res = await api.agent.run({ scope: agentScope });
+      setAgentResult(res);
+    } catch (err: any) {
+      alert(err.message || 'Failed to run context agent');
+    } finally {
+      setAgentRunning(false);
+    }
   };
 
   const handleSave = async () => {
@@ -117,6 +134,9 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
   const [reparsing, setReparsing] = useState(false);
   const [reparseStatus, setReparseStatus] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<string | null>(null);
+  const [extensionToken, setExtensionToken] = useState<string | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [generatingToken, setGeneratingToken] = useState(false);
 
   const testTelegram = async () => {
     setTelegramStatus('Sending…');
@@ -124,6 +144,26 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
       setTelegramStatus((await api.notifications.testTelegram()).message);
     } catch (err: any) {
       setTelegramStatus(err?.message || 'Test failed');
+    }
+  };
+
+  const handleGenerateExtensionToken = async () => {
+    setGeneratingToken(true);
+    try {
+      const { token } = await api.extension.generateToken();
+      setExtensionToken(token);
+    } catch (err: any) {
+      alert(err.message || 'Failed to generate token');
+    } finally {
+      setGeneratingToken(false);
+    }
+  };
+
+  const handleCopyToken = () => {
+    if (extensionToken) {
+      navigator.clipboard.writeText(extensionToken);
+      setTokenCopied(true);
+      setTimeout(() => setTokenCopied(false), 2000);
     }
   };
 
@@ -300,6 +340,142 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
         </div>
 
         {auth?.portalChecks && <CompanyPortals />}
+
+        {/* Section: Universal Browser Extension */}
+        <div className="card">
+          <div className="card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+              <Puzzle size={18} style={{ color: 'var(--color-primary)' }} />
+              <span className="card-title">Browser Extension (Universal Portal Sync)</span>
+            </div>
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={generatingToken}
+              onClick={handleGenerateExtensionToken}
+            >
+              <Key size={14} /> {extensionToken ? 'Regenerate Token' : 'Generate Token'}
+            </button>
+          </div>
+          <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+            <div className="text-caption" style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Sync silent status updates directly from your browser tabs on <strong>Amazon, Google, Microsoft, Qualcomm, Workday, SmartRecruiters, Greenhouse, Lever, Ashby, iCIMS</strong> and any custom company portals without storing passwords.
+            </div>
+
+            {extensionToken && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', padding: 'var(--space-2) var(--space-3)', background: 'var(--surface-secondary)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                <span className="font-mono text-caption" style={{ color: 'var(--color-primary)', wordBreak: 'break-all', flex: 1 }}>
+                  {extensionToken}
+                </span>
+                <button className="btn btn-ghost btn-sm" onClick={handleCopyToken} style={{ flexShrink: 0 }}>
+                  {tokenCopied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy Token</>}
+                </button>
+              </div>
+            )}
+
+            <div style={{ background: 'var(--surface-tertiary, rgba(255,255,255,0.02))', padding: 'var(--space-3)', borderRadius: 'var(--radius-md)', fontSize: 12, color: 'var(--text-muted)' }}>
+              <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>How to install & connect:</div>
+              <ol style={{ paddingLeft: 18, margin: 0, lineHeight: 1.6 }}>
+                <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) and enable <strong>Developer mode</strong> (top right).</li>
+                <li>Click <strong>Load unpacked</strong> and select the <code>extension</code> folder in this project (<code>c:\TSVV\Job_Trc\extension</code>).</li>
+                <li>Click the <strong>Job Tracker</strong> extension icon in your browser toolbar, open ⚙ Settings, and paste your API token.</li>
+              </ol>
+            </div>
+          </div>
+        </div>
+
+        {/* Section: AI Email Context Agent */}
+        <div className="card">
+          <div className="card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+              <Bot size={18} style={{ color: 'var(--color-primary)' }} />
+              <span className="card-title">AI Email Context Agent</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+              <select
+                className="select select-sm"
+                value={agentScope}
+                onChange={(e) => setAgentScope(e.target.value as any)}
+                disabled={agentRunning}
+                style={{ fontSize: 13, height: 32, padding: '0 8px' }}
+              >
+                <option value="all">Scan All Emails</option>
+                <option value="unprocessed">Scan Only Unprocessed</option>
+              </select>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={agentRunning}
+                onClick={handleRunAgent}
+              >
+                {agentRunning ? (
+                  <><RefreshCw size={14} className="spin" /> Analyzing...</>
+                ) : (
+                  <><Sparkles size={14} /> Run Context Agent</>
+                )}
+              </button>
+            </div>
+          </div>
+          <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+            <div className="text-caption" style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Reads through all your job emails, understands the true contextual intent (polite phrasing, contrastive clauses, outcome pivots), and automatically moves applications to the exact status:
+            </div>
+
+            {/* Target Statuses Tags */}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, margin: '4px 0' }}>
+              {[
+                { label: 'Applied', color: '#64748b' },
+                { label: 'Screening', color: '#0ea5e9' },
+                { label: 'Interview', color: '#8b5cf6' },
+                { label: 'Had an interview', color: '#a855f7' },
+                { label: 'Assessment', color: '#f59e0b' },
+                { label: 'Offer', color: '#10b981' },
+                { label: 'Rejected', color: '#ef4444' },
+                { label: 'Position filled', color: '#f43f5e' },
+              ].map((s) => (
+                <span
+                  key={s.label}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: '3px 8px',
+                    borderRadius: 999,
+                    backgroundColor: `${s.color}15`,
+                    color: s.color,
+                    border: `1px solid ${s.color}35`,
+                  }}
+                >
+                  ● {s.label}
+                </span>
+              ))}
+            </div>
+
+            {/* Agent Results Display */}
+            {agentResult && (
+              <div style={{ background: 'var(--surface-secondary)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: 'var(--space-3)' }}>
+                <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--color-primary)', marginBottom: 6 }}>
+                  ✓ Analysis Complete: {agentResult.totalAnalyzed} emails evaluated
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 16, marginBottom: 8 }}>
+                  <span><strong>{agentResult.appsMoved}</strong> applications moved</span>
+                  <span><strong>{agentResult.titlesUpgraded}</strong> roles upgraded</span>
+                </div>
+                {agentResult.actions && agentResult.actions.length > 0 && (
+                  <div style={{ maxHeight: 180, overflowY: 'auto', fontSize: 12, borderTop: '1px solid var(--border-subtle)', paddingTop: 6 }}>
+                    {agentResult.actions.slice(0, 10).map((act: any, idx: number) => (
+                      <div key={idx} style={{ padding: '3px 0', display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+                        <span><strong>{act.companyName}</strong> ({act.jobTitle}): {act.previousStatus} → <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{act.newStatus}</span></span>
+                      </div>
+                    ))}
+                    {agentResult.actions.length > 10 && (
+                      <div style={{ color: 'var(--text-muted)', fontSize: 11, fontStyle: 'italic', marginTop: 4 }}>
+                        + {agentResult.actions.length - 10} more applications updated
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
 
         {/* Section 3: Notifications */}
         <div className="card">

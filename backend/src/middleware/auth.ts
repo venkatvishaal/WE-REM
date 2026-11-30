@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { dbGet } from '../db/database';
+import { validateExtensionToken } from '../services/portal-sync.service';
 
 declare global {
   namespace Express {
@@ -40,8 +41,21 @@ export function endSession(res: Response): void {
   res.clearCookie(SESSION_COOKIE, { path: '/' });
 }
 
-/** Sets req.userId from the session cookie, or answers 401. The user must still exist (deleted accounts lose access at once). */
+/** Sets req.userId from Bearer token or session cookie, or answers 401. */
 export async function requireUser(req: Request, res: Response, next: NextFunction): Promise<void> {
+  // 1. Bearer token (Browser extension)
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) {
+    const extToken = authHeader.slice(7).trim();
+    const userId = await validateExtensionToken(extToken);
+    if (userId) {
+      req.userId = userId;
+      next();
+      return;
+    }
+  }
+
+  // 2. Session cookie (Web application)
   const token = readCookie(req, SESSION_COOKIE);
   try {
     const { sub } = jwt.verify(token || '', sessionSecret()) as { sub: string };

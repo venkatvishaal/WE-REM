@@ -3,7 +3,7 @@ import { ExternalLink, X, Trash2, Plus, Edit2, Check } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { api, type Application, type TimelineEvent } from '../api/client';
 import Timeline from './Timeline';
-import { RESPONSE_META } from '../responses';
+import { RESPONSE_META, getResponseMeta } from '../responses';
 
 interface Props {
   application: Application;
@@ -13,7 +13,7 @@ interface Props {
 }
 
 const STATUS_OPTIONS = [
-  'applied', 'screening', 'interview', 'assessment', 'offer', 'rejected', 'withdrawn',
+  'applied', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'rejected', 'position_filled', 'withdrawn',
 ];
 
 function DetailRow({ label, value, mono = false }: { label: string; value?: string | null; mono?: boolean }) {
@@ -238,7 +238,7 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
                   Applied {formatDate(application.applied_at)}
                   {application.first_response_at
                     ? ` → first reply in ${application.days_to_first_response ?? 0} days → latest: ${
-                        RESPONSE_META[application.last_response_type || 'none'].label
+                        getResponseMeta(application.last_response_type).label
                       } (${formatDate(application.last_response_at || undefined)})`
                     : ' → no reply from the company yet'}
                 </div>

@@ -143,18 +143,51 @@ export const SUBJECT_PATTERNS: Array<{ pattern: RegExp; eventType: string; statu
 // Rejections often arrive with friendly subjects ("Thank you for your interest"),
 // so the body wins. Phrases are specific to avoid acks ("we give careful consideration...").
 export const POSITION_FILLED_BODY_PATTERN =
-  /(?:position|role|requisition|opening) has (?:now |since )?been (?:filled|closed|canceled|cancelled)|no longer recruiting for this (?:role|position)/i;
+  /(?:position|role|requisition|opening) has (?:now |since )?been (?:filled|closed|canceled|cancelled)|no longer recruiting for this (?:role|position)|(?:recently |have )filled this position/i;
 export const REJECTION_BODY_PATTERN = new RegExp(
   [
     /did not select you/,
-    /(?:decided|chosen|elected) not to (?:move forward|proceed|progress|pursue)/,
-    /(?:decided|chosen|elected) to (?:move forward|proceed|go) with (?:other|another) candidate/,
-    /(?:moving forward|progressed|proceeding) with (?:other|another) candidates?/,
-    /pursue other candidates/,
-    /(?:will not|won't|are not|not be|no longer be) (?:be )?(?:moving forward|proceeding|progressing|advancing|pursuing)(?: with| in)? your (?:application|candidacy)/,
+    /not (?:been )?selected (?:for|to|as)/,
+    /haven't been selected|have not been selected/,
+    /not selected for this/,
+    /not selected for the (?:role|position|opportunity)/,
+    /were not selected/,
+    /was not selected/,
+    /not (?:able|going) to extend (?:further )?consideration/,
+    /unable to extend (?:further )?consideration/,
+    /cannot extend (?:further )?consideration/,
+    /won'?t be able to (?:invite|offer|extend|proceed|move forward|advance)/,
+    /will not be able to (?:invite|offer|extend|proceed|move forward|advance)/,
+    /unable to (?:invite|offer|extend|proceed|move forward|advance|pursue)/,
+    /not able to (?:invite|offer|extend|proceed|move forward|advance|pursue)/,
+    /cannot (?:invite|offer|extend|proceed|move forward|advance|pursue)/,
+    /did not meet the (?:minimum )?requirements/,
+    /haven't met the (?:minimum )?requirements/,
+    /have not met the (?:minimum )?requirements/,
+    /does not meet the (?:minimum )?requirements/,
+    /not meet the (?:minimum )?requirements/,
+    /(?:decided|chosen|elected) not to (?:move forward|proceed|progress|pursue|advance)/,
+    /(?:decision|decided) to not (?:move forward|proceed|progress|pursue|advance)/,
+    /(?:decided|chosen|elected) to (?:move forward|proceed|go|advance|pursue) with (?:other|another) (?:candidate|applicant)s?/,
+    /(?:moving forward|progressed|proceeding|advancing|going) with (?:other|another) (?:candidate|applicant)s?/,
+    /proceed with other (?:candidates|applicants)/,
+    /(?:pursue|pursuing) other (?:candidates|applicants)/,
+    /move ahead with other (?:candidates|applicants)/,
+    /moving ahead with other (?:candidates|applicants)/,
+    /(?:will not|won't|are not|not be|no longer be|unable to|cannot) (?:be )?(?:moving forward|proceeding|progressing|advancing|pursuing)(?: with| in)? your (?:application|candidacy)/,
     /regret to inform/,
-    /not (?:been )?selected (?:for|to)/,
+    /we regret that/,
+    /with regret/,
     /not able to offer you/,
+    /unable to offer you/,
+    /direction that better fits our needs/,
+    /better match (?:for )?(?:our|the) (?:current )?needs/,
+    /profiles? (?:are )?more closely (?:aligned|match)/,
+    /(?:other|another) applicant for this role/,
+    /no longer under consideration/,
+    /application (?:was|has been) unsuccessful/,
+    /unsuccessful in your application/,
+    /unfortunately.{0,40}(?:not (?:be )?(?:moving|proceeding|progressing|selected|offering)|unable|cannot|won't)/,
   ].map((r) => r.source).join('|'),
   'i',
 );
@@ -173,11 +206,17 @@ export const INTERVIEW_BODY_PATTERN = new RegExp(
   'i',
 );
 
-/** Normalizes curly quotes and drops conditional "if you don't hear from us..." sentences. */
+/** Normalizes curly quotes, HTML entities and drops conditional "if you don't hear from us..." sentences. */
 export function outcomeText(body: string): string {
   return body
     .slice(0, 6000)
     .replace(/[’‘]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .replace(/if you (?:do not|don't) hear[^.]*\./gi, '');
 }
@@ -280,8 +319,10 @@ export const JOB_TITLE_PATTERNS: RegExp[] = [
   /for the\s+([A-Za-z0-9\s\-_/&]+?)\s+(?:position|role|opening)/i,
 
   // Body patterns
-  /(?:role|job title|position):\s*([A-Za-z0-9\s,\-\/\.]{2,50})/i,
-  /(?:position|role|job|opportunity)\s+(?:of|for|as)\s*(?:a\s+|an\s+)?([A-Z][A-Za-z0-9\s,\-\/\.]{2,50}?)(?:\s+at|\s+\(|\.|\n|,)/i,
+  /(?:role|job title|position):\s*([A-Za-z0-9\s,\-\/\.]{2,60})/i,
+  /(?:position|role|opening)\s+of\s+([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+posted|\s+at|\s+with|\s*\(req|\.|\n)/i,
+  /(?:interest in|applying for|application for)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,#]+?)\s+(?:role|position|opening|opportunity)\s+(?:with|at|posted)/i,
+  /(?:position|role|job|opportunity)\s+(?:of|for|as)\s*(?:a\s+|an\s+)?([A-Z][A-Za-z0-9\s,\-\/\.]{2,60}?)(?:\s+at|\s+\(|\.|\n|,)/i,
 ];
 
 // ── Requisition ID Extraction Patterns ─────────────────────────
@@ -299,12 +340,13 @@ export const WORKDAY_REST_BASE = (tenant: string): string =>
 
 // ── Status FSM: allowed transitions ──────────────────────────
 export const STATUS_TRANSITIONS: Record<string, string[]> = {
-  applied:         ['acknowledged', 'under_review', 'screening', 'interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  acknowledged:    ['under_review', 'screening', 'interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  under_review:    ['screening', 'interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  screening:       ['interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  interview:       ['interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  assessment:      ['interview', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  applied:         ['acknowledged', 'under_review', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  acknowledged:    ['under_review', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  under_review:    ['screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  screening:       ['interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  interview:       ['interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  interviewed:     ['interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
+  assessment:      ['interview', 'interviewed', 'offer', 'position_filled', 'rejected', 'withdrawn'],
   offer:           ['withdrawn'],
   position_filled: [],
   rejected:        [],
@@ -318,6 +360,7 @@ export const STATUS_LABELS: Record<string, string> = {
   under_review:    'Under Review',
   screening:       'Screening',
   interview:       'Interview',
+  interviewed:     'Had an interview',
   assessment:      'Assessment',
   offer:           'Offer',
   position_filled: 'Position Filled',
@@ -332,6 +375,7 @@ export const STATUS_COLORS: Record<string, string> = {
   under_review:    'status-review',
   screening:       'status-review',
   interview:       'status-interview',
+  interviewed:     'status-interview',
   assessment:      'status-assessment',
   offer:           'status-offer',
   position_filled: 'status-filled',

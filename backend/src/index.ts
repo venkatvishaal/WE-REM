@@ -17,6 +17,8 @@ import applicationsRouter from './routes/applications';
 import notificationsRouter from './routes/notifications';
 import statsRouter from './routes/stats';
 import settingsRouter from './routes/settings';
+import extensionRouter from './routes/extension';
+import agentRouter from './routes/agent';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3001', 10);
@@ -24,7 +26,17 @@ const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:5173';
 const OAUTH_STATE_COOKIE = 'oauth_state';
 
 app.set('trust proxy', 1); // Render terminates HTTPS in front of the app
-app.use(cors({ origin: FRONTEND_URL, credentials: true }));
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow frontend, extension (chrome-extension://), and no-origin (server-to-server)
+    if (!origin || origin === FRONTEND_URL || /^chrome-extension:\/\//.test(origin)) {
+      callback(null, true);
+    } else {
+      callback(null, false);
+    }
+  },
+  credentials: true,
+}));
 app.use(express.json());
 
 // ── Public routes ──────────────────────────────────────────────
@@ -131,6 +143,8 @@ app.use('/api/settings', settingsRouter);
 if (process.env.ENABLE_PORTAL_CHECKS === 'true') {
   app.use('/api/portal', require('./routes/portal').default);
 }
+app.use('/api/extension', extensionRouter);
+app.use('/api/agent', agentRouter);
 
 // ── Built frontend (production: one service, one domain) ───────
 const FRONTEND_DIST = path.resolve(__dirname, '../../frontend/dist');

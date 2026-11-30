@@ -184,6 +184,35 @@ export const api = {
       request('/settings', { method: 'PATCH', body: JSON.stringify(data) }),
   },
 
+  // ── Extension ──────────────────────────────────────────────────
+  extension: {
+    generateToken: () => request<{ token: string }>('/extension/token', { method: 'POST' }),
+    ping: () => request<{ connected: boolean }>('/extension/ping'),
+  },
+
+  // ── AI Context Agent ──────────────────────────────────────────
+  agent: {
+    run: (options?: { scope?: 'all' | 'unprocessed'; dryRun?: boolean }) =>
+      request<{
+        success: boolean;
+        totalAnalyzed: number;
+        appsMoved: number;
+        titlesUpgraded: number;
+        breakdown: Record<string, number>;
+        actions: Array<{
+          applicationId: string;
+          companyName: string;
+          jobTitle: string;
+          previousStatus: string;
+          newStatus: string;
+          reasoning: string;
+          emailSubject: string;
+          emailDate: string;
+        }>;
+      }>('/agent/run', { method: 'POST', body: JSON.stringify(options || {}) }),
+    status: () => request<{ distribution: Record<string, number>; hadInterviewCount: number }>('/agent/status'),
+  },
+
   // ── Monitor ───────────────────────────────────────────────────
   portal: {
     status: () => request<PortalStatus>('/portal/status'),

@@ -35,7 +35,7 @@ router.get('/', ah(async (req: Request, res: Response) => {
   const params: unknown[] = [uid(req)];
 
   if (status === 'interviewed') {
-    conditions.push(`EXISTS (SELECT 1 FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview')`);
+    conditions.push(`(a.status = 'interviewed' OR EXISTS (SELECT 1 FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview'))`);
   } else if (status && status !== 'all') {
     conditions.push('a.status = ?');
     params.push(status);

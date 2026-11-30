@@ -38,6 +38,11 @@ const apply = (m: ReturnType<typeof msg>) => {
   assert.strictEqual(st('Thank you for your interest', 'walmart@myworkday.com', 'At this time we have decided not to move forward with your application.'), 'rejected');
   assert.strictEqual(st('Your Application with Danfoss', 'Danfoss Careers <NoReplyHR@danfoss.com>', 'The role has now been filled, and we are closing the process.'), 'position_filled');
   assert.strictEqual(st('Regarding your Honeywell Application for Intern', 'Human Resources <hr@honeywell.com>', 'We will not be pursuing your candidacy for this position.'), 'rejected');
+  assert.strictEqual(st('Your Application for Application Development Engineer (I) – Thank You for Your Interest', 'NCR Voyix Workday <ncr@myworkday.com>', 'We are not able to extend further consideration to you regarding this opportunity.'), 'rejected');
+  assert.strictEqual(st('Thank you for your interest in this role.', 'qualys@myworkday.com', 'unfortunately, we have to inform you that this time we won’t be able to invite you to the next phase of our selection process.'), 'rejected');
+  assert.strictEqual(st('Thank you for your interest in Ford Motor Company', 'Ford Careers <RecruitingNoReply@ford.com>', 'Unfortunately, your application did not meet the minimum requirements for this position.'), 'rejected');
+  assert.strictEqual(st('Regarding your Application to Agoda', 'no-reply@agoda.global', 'however, we are sadly unable to move forward with your candidacy. There are candidates whose profiles are more closely aligned.'), 'rejected');
+  assert.strictEqual(st('Your application for our Software Engineer, Intern role at Stripe', 'no-reply@stripe.com', 'unfortunately are going in a direction that better fits our needs at this time.'), 'rejected');
   // Acks with cautious wording stay "applied"
   assert.strictEqual(st('Thanks for your application!', 'haier@myworkday.com', 'Your application is given careful consideration.'), 'applied');
   assert.strictEqual(st('We have received your Application', 'no-reply@hackerrankcareers.com', 'If you do not hear from us within 2 weeks, it means we are unable to proceed with your application at this time.'), 'applied');
@@ -69,6 +74,9 @@ const apply = (m: ReturnType<typeof msg>) => {
   assert.strictEqual(title('Thanks for taking the Customer Experience Engineer 1 - Bangalore (Hybrid)', 'HackerRank Inc Hiring Team <support@hackerrankforwork.com>', 'Your interview is complete.'), 'Customer Experience Engineer 1');
   assert.strictEqual(title('Thanks for taking the AI TA Screen - Software Development Engineer Intern - Bangalore (Onsite)', 'HackerRank Inc Hiring Team <support@hackerrankforwork.com>', 'Your interview is complete.'), 'Software Development Engineer Intern');
   assert.strictEqual(title('Exciting News: We have received your Application || Software Development Engineer Intern ||', 'no-reply@hackerrankcareers.com'), 'Software Development Engineer Intern');
+  assert.strictEqual(title('Your Application for Application Development Engineer (I) – Thank You for Your Interest', 'ncr@myworkday.com'), 'Application Development Engineer');
+  assert.strictEqual(title('Thank you for your interest in this role.', 'qualys@myworkday.com', 'your interest in the Intern, Engineering role with Qualys.'), 'Intern, Engineering');
+  assert.strictEqual(title('Thank you for your interest in Ford Motor Company', 'RecruitingNoReply@ford.com', 'Thank you for your interest in the Software Engineer - #71849 position at Ford Motor Company'), 'Software Engineer');
   // Hackathon / programme "shortlists" are not interviews
   assert.notStrictEqual(st('Congratulations! You Have Been Shortlisted for HackVega 2.0', 'MyCareernet <alerts@mycareernet.co>', 'Round 2 starts soon.'), 'interview');
   assert.strictEqual(st('LTM Early Career Hiring | Shortlisted for Online Assessment', 'ECH <ech@ltm.com>', 'Please take the online assessment.'), 'assessment');

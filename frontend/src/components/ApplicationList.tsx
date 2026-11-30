@@ -1,8 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Search, Plus, RefreshCw, ChevronUp, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Search, Plus, RefreshCw, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { format, formatDistanceToNow, parseISO } from 'date-fns';
 import { api, type Application } from '../api/client';
-import { RESPONSE_META } from '../responses';
+import { RESPONSE_META, getResponseMeta } from '../responses';
 import ApplicationDetail from './ApplicationDetail';
 import AddApplicationModal from './AddApplicationModal';
 
@@ -22,9 +22,11 @@ const STATUS_DOT_CLASSES: Record<string, string> = {
   applied: 'applied',
   screening: 'screening',
   interview: 'interview',
+  interviewed: 'interview',
   assessment: 'screening',
   offer: 'offer',
   rejected: 'rejected',
+  position_filled: 'rejected',
 };
 
 const days = (n?: number | null) => `${n ?? 0} day${n === 1 ? '' : 's'}`;
@@ -49,6 +51,20 @@ export default function ApplicationList() {
   const [pagination, setPagination] = useState({ total: 0, pages: 1 });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [agentRunning, setAgentRunning] = useState(false);
+
+  const handleRunAgent = async () => {
+    setAgentRunning(true);
+    try {
+      const res = await api.agent.run({ scope: 'all' });
+      await fetchApps();
+      alert(`AI Context Agent Complete!\n\nAnalyzed: ${res.totalAnalyzed} emails\nMoved: ${res.appsMoved} applications\nRoles Upgraded: ${res.titlesUpgraded}`);
+    } catch (err: any) {
+      alert(err.message || 'Failed to run context agent');
+    } finally {
+      setAgentRunning(false);
+    }
+  };
 
   const fetchApps = useCallback(async () => {
     setLoading(true);
@@ -97,10 +113,21 @@ export default function ApplicationList() {
           <p className="page-subtitle">{pagination.total} total job applications tracked</p>
         </div>
 
-        <button className="btn btn-primary btn-sm" onClick={() => setIsAddModalOpen(true)}>
-          <Plus size={14} />
-          <span>Add application</span>
-        </button>
+        <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={handleRunAgent}
+            disabled={agentRunning}
+            title="Scan all emails, understand context, and move applications to correct status"
+          >
+            {agentRunning ? <RefreshCw size={14} className="spin" /> : <Sparkles size={14} />}
+            <span>{agentRunning ? 'Analyzing...' : 'AI Context Agent'}</span>
+          </button>
+          <button className="btn btn-primary btn-sm" onClick={() => setIsAddModalOpen(true)}>
+            <Plus size={14} />
+            <span>Add application</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Bar */}
@@ -230,7 +257,7 @@ export default function ApplicationList() {
                     </td>
                     <td>
                       {(() => {
-                        const meta = RESPONSE_META[app.last_response_type || 'none'];
+                        const meta = getResponseMeta(app.last_response_type);
                         return (
                           <>
                             <span className="status-badge">

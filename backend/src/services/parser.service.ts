@@ -238,8 +238,8 @@ function cleanJobTitle(title: string, companyName?: string): string {
   // Strip leading requisition IDs like "R5033608 Intern-Cybersecurity" -> "Intern-Cybersecurity"
   cleaned = cleaned.replace(/^(?:R-?\d{5,}|JR-?\d{4,}|REQ-?\d{4,})\s*[-–:]?\s*/i, '').trim();
 
-  // Strip trailing requisition codes like "Intern - R00244571" -> "Intern"
-  cleaned = cleaned.replace(/\s*[-–]\s*(?:R-?|JR-?|REQ-?)?\d+.*$/i, '').trim();
+  // Strip trailing requisition codes like "Intern - R00244571" -> "Intern" or "Software Engineer - #71849" -> "Software Engineer"
+  cleaned = cleaned.replace(/\s*[-–]\s*(?:R-?|JR-?|REQ-?)?#?\d+.*$/i, '').trim();
 
   // Real titles start with a capital or digit; "this", "following", "fer" are sentence fragments
   if (/^[a-z]/.test(cleaned)) return GENERIC_TITLE;
@@ -253,7 +253,7 @@ function cleanJobTitle(title: string, companyName?: string): string {
 
   if (
     cleaned.length < 2 ||
-    cleaned.length > 70 ||
+    cleaned.length > 85 ||
     /^(?:the|a|an|position|role|job|opportunity|candidate|application|openings|update)$/i.test(cleaned) ||
     (companyName && lower === companyName.toLowerCase())
   ) {
@@ -363,9 +363,11 @@ export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
   // ── Job Title Prioritization ──
   let rawJobTitle =
     extractFirstMatch(msg.subject, [
+      /your application\s*\|\s*([A-Za-z0-9\s\-_/&,]+?)(?:\s+[A-Z0-9]{5,}|\s+at|\s*$)/i,
       /update on your application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+at|\s*\(|\.|\s*$)/i,
-      /application for (?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)\s+(?:position|role|opening)/i,
+      /application for (?:our\s+|the\s+)?([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+(?:role|position|opening)|\s*[-–]\s*thank you|\s*\(|\.|\s*$)/i,
       /application (?:received|submitted)\s+for\s+(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
+      /recent job application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*#?\d+|\s*$)/i,
       /job application to [^:]+:\s*([A-Za-z0-9\s\-_/&,]+)/i,
       /job application to [^-–]+[-–]\s*([A-Za-z0-9\s\-_/&,]+)/i,
       /job application update:\s*(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
