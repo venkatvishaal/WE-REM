@@ -1,15 +1,17 @@
 import { dbAll, dbRun, dbGet } from '../db/database';
-import { generateId } from '../utils/crypto';
 import {
   extractPortalInfo,
   formatTenantName,
-  canTransitionStatus,
+  extractExplicitAppliedDate,
   outcomeText,
   REJECTION_BODY_PATTERN,
   POSITION_FILLED_BODY_PATTERN,
   INTERVIEW_BODY_PATTERN,
 } from '../utils/workday-patterns';
 import { parseEmail, extractEmailMetadata, stripHtml } from './parser.service';
+import { classifyEmailEvent, isGeminiEnabled, ClassifierUnavailable, PROMPT_VERSION, Verdict } from './gemini-classifier.service';
+import { applyEvidence } from './evidence.service';
+import { stripQuotedReply } from './parser.service';
 
 export type TargetApplicationStatus =
   | 'applied'
@@ -26,6 +28,7 @@ export interface AgentEmailAnalysis {
   companyName: string;
   jobTitle: string;
   requisitionId?: string;
+  appliedDateMentioned?: string;
   targetStatus: TargetApplicationStatus;
   confidence: number;
   reasoning: string;
@@ -37,17 +40,25 @@ export interface AgentEmailAnalysis {
 export interface AgentSyncResult {
   totalAnalyzed: number;
   appsMoved: number;
+  appsCreated: number;
+  datesCorrected: number;
   titlesUpgraded: number;
-  breakdown: Record<TargetApplicationStatus, number>;
+  geminiEnabled: boolean;
+  geminiAnalyzed: number;
+  geminiCached: number;
+  breakdown: Record<string, number>;
+  reviewQueued: number;
+  geminiDeferred: number;
   actions: Array<{
     applicationId: string;
     companyName: string;
     jobTitle: string;
     previousStatus: string;
-    newStatus: TargetApplicationStatus;
+    newStatus: string;
     reasoning: string;
     emailSubject: string;
     emailDate: string;
+    source?: 'rules' | 'gemini' | 'gemini-cache';
   }>;
 }
 
@@ -209,6 +220,8 @@ const ASSESSMENT_PATTERNS = [
 const SCREENING_PATTERNS = [
   /\bapplication.{0,20}under.{0,10}review\b/i,
   /\breviewing (?:your )?application\b/i,
+  /\breviewing resumes?\b/i,
+  /\bcurrently reviewing\b.*\b(?:hiring manager|resumes|applications)\b/i,
   /\brecruiter (?:phone|screening|call)\b/i,
   /\bphone screen\b/i,
   /\bquick 15-minute\b/i,
@@ -236,9 +249,10 @@ const NON_JOB_PATTERNS = [
   /\bjob alert|jobs matching your preferences|new jobs posted|recommended jobs|jobs you may be interested in|daily job alert|\b\d+\+\s*new job\(s\)|new job opportunities|career postings alert|immediate requirement for|\bapply now\b|applications invited/i,
   /\bcompete in weekly contest|webinar|hackathon by|join discord|black friday|cyber monday|white friday|sale ends\b/i,
   /\bcontinue to apply for the job\b|\bwe saved a draft of your job application\b/i,
+  /\bweekly digest\b|\bcan you give me a testimonial\b|\bpre-placement interviews\b|\blakh\b|\bhiring challenge: your assessment is live\b|\bis live! have you attempted your assessment yet\b/i,
   /^(?:re|fwd?|fw):.*@(?:gmail|yahoo|outlook|hotmail)\./i,
   /jobalerts-noreply@linkedin\.com|newsletters-noreply@linkedin\.com|recommendationnc@naukri\.com|noreply@njoyn\.com|jobs2web\.com|match\.indeed\.com/i,
-  /donotreply@tryhackme|info\.paperpal|e\.udemymail\.com|noreply@leetcode\.com|no-reply@lablab\.build|noreply@medium\.com|noreply@glassdoor\.com|noreply@unstop\.news|noreply@wfglobal\.org|no-reply@render\.com|accounts\.google\.com|CloudPlatform-noreply@google\.com|noreply@github\.com|welcome@supabase\.com|streaks@chess\.com|noreply@codingame\.com|DoNotReply@acciojob\.com|kickresume\.com|coursecareers\.com|comptia\.org|pinterest\.com|devinterview\.ai|codecademy\.com/i,
+  /donotreply@tryhackme|info\.paperpal|e\.udemymail\.com|leetcode\.com|hackerearth\.com|beehiiv\.com|substack\.com|no-reply@lablab\.build|noreply@medium\.com|noreply@glassdoor\.com|noreply@unstop\.news|noreply@wfglobal\.org|no-reply@render\.com|accounts\.google\.com|CloudPlatform-noreply@google\.com|noreply@github\.com|welcome@supabase\.com|streaks@chess\.com|noreply@codingame\.com|DoNotReply@acciojob\.com|kickresume\.com|coursecareers\.com|comptia\.org|pinterest\.com|devinterview\.ai|codecademy\.com/i,
 ];
 
 export class EmailContextAgent {
@@ -288,6 +302,7 @@ export class EmailContextAgent {
     const companyName = parsed?.companyName || fallbackMeta?.companyName || 'Unknown Company';
     const jobTitle = parsed?.jobTitle || fallbackMeta?.jobTitle || 'Position Applied';
     const requisitionId = parsed?.requisitionId || fallbackMeta?.requisitionId;
+    const appliedDateMentioned = extractExplicitAppliedDate(fullText, email.receivedAt);
 
     // 3. Contextual Decision Engine (evaluating against user's 8 statuses)
     let targetStatus: TargetApplicationStatus = 'applied';
@@ -406,6 +421,7 @@ export class EmailContextAgent {
       companyName,
       jobTitle,
       requisitionId,
+      appliedDateMentioned,
       targetStatus,
       confidence,
       reasoning,
@@ -416,214 +432,234 @@ export class EmailContextAgent {
   }
 
   /**
-   * Reads all stored emails, deeply understands context, and moves applications
-   * to their correct status in the user's dropdown.
+   * Decides whether an email should be evaluated by Gemini in hybrid or full mode.
+   */
+  private isHardNonJob(subject: string, sender: string, rawBody: string): boolean {
+    return (
+      NON_JOB_PATTERNS.some((p) => p.test(subject) || p.test(sender) || p.test(rawBody.slice(0, 600))) ||
+      (/^(?:re|fwd?|fw):/i.test(subject) && /@(?:gmail|yahoo|outlook|hotmail)\./i.test(sender))
+    );
+  }
+
+  private shouldUseGemini(
+    ruleAnalysis: AgentEmailAnalysis,
+    email: { subject: string; sender: string; bodyText: string },
+    mode: 'hybrid' | 'full',
+  ): boolean {
+    if (this.isHardNonJob(email.subject || '', email.sender || '', email.bodyText || '')) {
+      return false;
+    }
+    if (mode === 'full') return true;
+
+    // Hybrid mode: invoke Gemini when rule engine is uncertain or sees custom no-reply / unknown company/role
+    const isNoReplySender = /no.?reply|donotreply|do-not-reply|noreply/i.test(email.sender || '');
+    if (!ruleAnalysis.isJobRelated) return true;
+    if (ruleAnalysis.companyName === 'Unknown Company') return true;
+    if (ruleAnalysis.jobTitle === 'Position Applied' && ruleAnalysis.targetStatus !== 'applied') return true;
+    if (isNoReplySender && ruleAnalysis.confidence <= 0.85) return true;
+    return false;
+  }
+
+  /**
+   * Loads stored emails while auto-healing any corrupted TOAST body_text pointer
+   * so one damaged row never aborts the entire agent run.
+   */
+  private async loadEmailsSafely(userId: string, scope: 'all' | 'unprocessed' | 'mismatches'): Promise<any[]> {
+    const whereClause =
+      scope === 'unprocessed'
+        ? 'WHERE user_id = ? AND (parsed = 0 OR agent_analyzed_at IS NULL)'
+        : 'WHERE user_id = ?';
+    try {
+      return await dbAll<any>(`SELECT * FROM email_messages ${whereClause} ORDER BY received_at ASC`, [userId]);
+    } catch (err: any) {
+      if (!/toast|missing chunk/i.test(err?.message || '')) throw err;
+      console.warn('[EmailContextAgent] Detected damaged TOAST body_text row(s); repairing row-by-row...');
+      const metaRows = await dbAll<any>(
+        `SELECT id, user_id, gmail_message_id, application_id, subject, sender, received_at, parsed, agent_analysis_json, agent_analyzed_at, created_at
+         FROM email_messages ${whereClause} ORDER BY received_at ASC`,
+        [userId],
+      );
+      for (const row of metaRows) {
+        try {
+          const bodyRow = await dbGet<{ body_text: string | null }>('SELECT body_text FROM email_messages WHERE id = ?', [row.id]);
+          row.body_text = bodyRow?.body_text || '';
+        } catch {
+          row.body_text = '';
+          await dbRun("UPDATE email_messages SET body_text = '' WHERE id = ?", [row.id]).catch(() => {});
+        }
+      }
+      return metaRows;
+    }
+  }
+
+  /**
+   * Reads all stored emails, applies hybrid local rules + Gemini LLM structured classification,
+   * and moves applications to their accurate statuses.
    */
   public async runOnStoredEmails(
     userId: string,
-    options: { scope?: 'all' | 'unprocessed' | 'mismatches'; dryRun?: boolean } = {},
+    options: {
+      scope?: 'all' | 'unprocessed' | 'mismatches';
+      dryRun?: boolean;
+      mode?: 'hybrid' | 'full';
+      maxGeminiCalls?: number;
+      refreshCache?: boolean;
+    } = {},
   ): Promise<AgentSyncResult> {
     const scope = options.scope || 'all';
     const dryRun = !!options.dryRun;
+    const mode: 'hybrid' | 'full' = options.mode || (process.env.GEMINI_MODE === 'full' ? 'full' : 'hybrid');
+    const maxGeminiCalls = options.maxGeminiCalls ?? 40;
+    const geminiActive = isGeminiEnabled();
 
-    console.log(`[EmailContextAgent] Starting agent run for user ${userId} (scope: ${scope}, dryRun: ${dryRun})...`);
+    console.log(
+      `[EmailContextAgent] Starting agent run for user ${userId} (scope: ${scope}, dryRun: ${dryRun}, gemini: ${geminiActive ? mode : 'disabled'})...`,
+    );
 
-    let query = 'SELECT * FROM email_messages WHERE user_id = ? ORDER BY received_at ASC';
-    if (scope === 'unprocessed') {
-      query = 'SELECT * FROM email_messages WHERE user_id = ? AND parsed = 0 ORDER BY received_at ASC';
-    }
+    const emails = await this.loadEmailsSafely(userId, scope);
+    const userApps = await dbAll<any>(
+      'SELECT id, company_name, job_title, requisition_id, status FROM applications WHERE user_id = ?',
+      [userId],
+    );
 
-    const emails = await dbAll<any>(query, [userId]);
     const result: AgentSyncResult = {
       totalAnalyzed: emails.length,
       appsMoved: 0,
+      appsCreated: 0,
+      datesCorrected: 0,
       titlesUpgraded: 0,
-      breakdown: {
-        applied: 0,
-        screening: 0,
-        interview: 0,
-        interviewed: 0,
-        assessment: 0,
-        offer: 0,
-        rejected: 0,
-        position_filled: 0,
-      },
+      geminiEnabled: geminiActive,
+      geminiAnalyzed: 0,
+      geminiCached: 0,
+      breakdown: {},
+      reviewQueued: 0,
+      geminiDeferred: 0,
       actions: [],
     };
 
     const now = new Date().toISOString();
+    let geminiDown = false;
 
     for (const em of emails) {
-      const analysis = this.analyze({
+      const body = stripQuotedReply(em.body_text || '');
+      if (this.isHardNonJob(em.subject || '', em.sender || '', body)) {
+        if (!dryRun) await dbRun('UPDATE email_messages SET agent_analyzed_at = ? WHERE id = ?', [now, em.id]);
+        continue;
+      }
+      const ruleAnalysis = this.analyze({ subject: em.subject, sender: em.sender, bodyText: body, receivedAt: em.received_at });
+
+      // Cached verdict from the current prompt version, else ask the model (judgement, not keywords)
+      let verdict: Verdict | null = null;
+      let source: 'gemini' | 'gemini-cache' = 'gemini';
+      try {
+        const cached = em.agent_analysis_json ? JSON.parse(em.agent_analysis_json) : null;
+        if (cached?.promptVersion === PROMPT_VERSION && !options.refreshCache) { verdict = cached; source = 'gemini-cache'; result.geminiCached++; }
+      } catch { /* old or broken cache: re-classify */ }
+
+      if (!verdict) {
+        const needsModel = this.shouldUseGemini(ruleAnalysis, { subject: em.subject || '', sender: em.sender || '', bodyText: body }, mode);
+        if (!needsModel) {
+          // The rule-based email pipeline (parser) already handled this one
+          if (!dryRun) await dbRun('UPDATE email_messages SET agent_analyzed_at = ? WHERE id = ?', [now, em.id]);
+          continue;
+        }
+        if (!geminiActive || geminiDown || result.geminiAnalyzed >= maxGeminiCalls) {
+          result.geminiDeferred++; // stays unprocessed; retried on the next run, never guessed
+          continue;
+        }
+        const hintCompany = ruleAnalysis.companyName !== 'Unknown Company' ? ruleAnalysis.companyName.toLowerCase() : '';
+        try {
+          verdict = await classifyEmailEvent({
+            userId,
+            subject: em.subject || '',
+            sender: em.sender || '',
+            receivedAt: em.received_at,
+            bodyText: outcomeText(stripEmailBoilerplate(body)),
+            trackedApps: userApps
+              .filter((a) => !hintCompany || (a.company_name || '').toLowerCase().includes(hintCompany))
+              .slice(0, 8)
+              .map((a) => ({ companyName: a.company_name, jobTitle: a.job_title, requisitionId: a.requisition_id, status: a.status })),
+          });
+        } catch (err) {
+          if (err instanceof ClassifierUnavailable) {
+            geminiDown = true;
+            result.geminiDeferred++;
+            console.warn('[EmailContextAgent] Model unavailable; remaining emails wait for the next run:', err.message);
+            continue;
+          }
+          throw err;
+        }
+        result.geminiAnalyzed++;
+        if (!verdict) { result.geminiDeferred++; continue; }
+        if (!dryRun) {
+          await dbRun('UPDATE email_messages SET agent_analysis_json = ?, agent_analyzed_at = ?, parsed = 1 WHERE id = ?', [JSON.stringify(verdict), now, em.id]);
+        }
+      }
+
+      if (!verdict.isJobRelated) continue;
+      result.breakdown[verdict.event] = (result.breakdown[verdict.event] || 0) + 1;
+      if (dryRun) continue;
+
+      const company = verdict.company || (ruleAnalysis.companyName !== 'Unknown Company' ? ruleAnalysis.companyName : undefined);
+      const r = await applyEvidence(userId, {
+        source: 'agent',
+        sourceId: em.id,
+        event: verdict.event,
+        company,
+        jobTitle: verdict.jobTitle,
+        requisitionId: verdict.jobId,
+        threadId: em.thread_id || undefined,
+        applicationId: undefined,
+        occurredAt: verdict.eventDate && verdict.eventDate <= em.received_at.slice(0, 10) ? `${verdict.eventDate}T12:00:00.000Z` : em.received_at,
+        appliedAt: verdict.appliedDate && verdict.appliedDate <= em.received_at.slice(0, 10) ? `${verdict.appliedDate}T12:00:00.000Z` : undefined,
+        confidence: verdict.confidence,
+        evidence: verdict.evidence.map((e) => e.text).join(' · '),
+        reason: verdict.downgraded ? `${verdict.reason} [${verdict.downgraded}]` : verdict.reason,
+        modelVersion: `${verdict.model}/${verdict.promptVersion}`,
         subject: em.subject,
-        sender: em.sender,
-        bodyText: em.body_text || '',
-        receivedAt: em.received_at,
       });
 
-      if (!analysis.isJobRelated) continue;
-
-      result.breakdown[analysis.targetStatus] = (result.breakdown[analysis.targetStatus] || 0) + 1;
-
-      // Find matching application
-      let appId = em.application_id;
-      let app: any = null;
-
-      if (appId) {
-        app = await dbGet<any>('SELECT * FROM applications WHERE id = ? AND user_id = ?', [appId, userId]);
+      if (r.result === 'review_required') { result.reviewQueued++; continue; }
+      if (r.applicationId) {
+        await dbRun('UPDATE email_messages SET application_id = COALESCE(application_id, ?) WHERE id = ?', [r.applicationId, em.id]);
+        // The agent settled this email, so any open "is this an offer?" question from the rules is answered
+        await dbRun(`UPDATE review_items SET status = 'resolved', resolution = 'agent', resolved_at = ? WHERE user_id = ? AND source = 'email' AND source_id = ? AND status = 'open'`, [now, userId, em.id]);
       }
-
-      // If not linked or application missing, find by requisition ID or company
-      if (!app) {
-        if (analysis.requisitionId) {
-          app = await dbGet<any>(
-            'SELECT * FROM applications WHERE user_id = ? AND requisition_id = ? LIMIT 1',
-            [userId, analysis.requisitionId],
-          );
-        }
-        if (!app && analysis.companyName && analysis.companyName !== 'Unknown Company') {
-          const candidateApps = await dbAll<any>(
-            'SELECT * FROM applications WHERE user_id = ? AND LOWER(company_name) = LOWER(?) ORDER BY applied_at ASC',
-            [userId, analysis.companyName],
-          );
-          if (candidateApps.length === 1) {
-            app = candidateApps[0];
-          } else if (candidateApps.length > 1) {
-            // A. Try matching by job title similarity
-            if (analysis.jobTitle && analysis.jobTitle !== 'Position Applied') {
-              const normSearch = analysis.jobTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
-              const titleMatch = candidateApps.find((a) => {
-                const normApp = (a.job_title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-                return normApp && (normApp.includes(normSearch) || normSearch.includes(normApp));
-              });
-              if (titleMatch) {
-                app = titleMatch;
-              }
-            }
-            // B. If no title match, match chronologically (application active on or before this email date)
-            if (!app) {
-              const emailTime = new Date(em.received_at).getTime();
-              const validByDate = candidateApps.filter((a) => {
-                const appTime = new Date(a.applied_at).getTime();
-                return appTime <= emailTime + 2 * 24 * 60 * 60 * 1000;
-              });
-              if (validByDate.length > 0) {
-                app = validByDate[validByDate.length - 1];
-              } else {
-                app = candidateApps[0];
-              }
-            }
-          }
-        }
-        if (app && !dryRun) {
-          await dbRun('UPDATE email_messages SET application_id = ? WHERE id = ?', [app.id, em.id]);
-        }
-      }
-
-      if (!app) continue;
-
-      const prevStatus = app.status;
-      const newStatus = analysis.targetStatus;
-      const stageRank: Record<string, number> = {
-        applied: 1,
-        acknowledged: 1,
-        under_review: 2,
-        screening: 2,
-        assessment: 3,
-        interview: 4,
-        interviewed: 5,
-        offer: 6,
-        rejected: 7,
-        position_filled: 7,
-        withdrawn: 7,
-      };
-      const prevRank = stageRank[prevStatus] ?? 0;
-      const nextRank = stageRank[newStatus] ?? 0;
-      const isTerminalStatus = ['rejected', 'position_filled', 'withdrawn', 'offer'].includes(prevStatus);
-      const isStrictlyNewerThanActivity =
-        Date.parse(em.received_at) > Date.parse(app.last_activity_at || app.applied_at || '1970-01-01') + 60_000;
-      // Move forward monotonically; only allow lateral/round-2 interview moves for genuinely newer emails
-      const statusNeedsUpdate = prevStatus !== newStatus && !isTerminalStatus && (
-        nextRank > prevRank ||
-        (isStrictlyNewerThanActivity && canTransitionStatus(prevStatus, newStatus))
-      );
-
-      // Check if job title can be upgraded
-      const isPlaceholderTitle = !app.job_title || app.job_title === 'Position Applied' || app.job_title.toLowerCase().includes('position applied');
-      const hasSpecificTitle = analysis.jobTitle && analysis.jobTitle !== 'Position Applied';
-      const titleNeedsUpdate = isPlaceholderTitle && hasSpecificTitle;
-
-      if (statusNeedsUpdate || titleNeedsUpdate) {
-        if (!dryRun) {
-          const updatedTitle = titleNeedsUpdate ? analysis.jobTitle : app.job_title;
-          const updatedReq = app.requisition_id || analysis.requisitionId || null;
-          const responseType =
-            newStatus === 'offer' ? 'accepted' :
-            newStatus === 'interview' || newStatus === 'interviewed' ? 'interview' :
-            newStatus === 'assessment' || newStatus === 'screening' ? 'moved_forward' :
-            newStatus === 'rejected' || newStatus === 'position_filled' ? 'rejected' :
-            app.last_response_type || null;
-
-          await dbRun(
-            `UPDATE applications
-             SET status = ?,
-                 job_title = ?,
-                 requisition_id = ?,
-                 last_activity_at = GREATEST(last_activity_at, ?),
-                 last_response_type = ?,
-                 last_response_at = COALESCE(?, last_response_at),
-                 updated_at = ?
-             WHERE id = ?`,
-            [
-              newStatus,
-              updatedTitle,
-              updatedReq,
-              em.received_at,
-              responseType,
-              responseType ? em.received_at : null,
-              now,
-              app.id,
-            ],
-          );
-
-          // Add timeline event
-          await dbRun(
-            `INSERT INTO timeline_events (id, application_id, event_type, source, title, description, occurred_at)
-             VALUES (?, ?, ?, 'agent', ?, ?, ?)`,
-            [
-              generateId(),
-              app.id,
-              newStatus === 'interviewed' ? 'interview' : newStatus,
-              `Agent Moved: ${STATUS_DISPLAY_NAMES[newStatus] || newStatus}`,
-              `${analysis.reasoning} (${em.subject})`,
-              em.received_at,
-            ],
-          );
-        }
-
-        if (statusNeedsUpdate) result.appsMoved++;
-        if (titleNeedsUpdate) result.titlesUpgraded++;
-
+      if (r.result === 'created') result.appsCreated++;
+      if (r.statusChanged && r.result !== 'created') result.appsMoved++;
+      if (r.result === 'created' || r.statusChanged) {
         result.actions.push({
-          applicationId: app.id,
-          companyName: app.company_name,
-          jobTitle: titleNeedsUpdate ? analysis.jobTitle : app.job_title,
-          previousStatus: prevStatus,
-          newStatus,
-          reasoning: analysis.reasoning,
+          applicationId: r.applicationId!,
+          companyName: company || '',
+          jobTitle: verdict.jobTitle || 'Position Applied',
+          previousStatus: r.previousStatus || 'untracked',
+          newStatus: r.newStatus || '',
+          reasoning: verdict.reason,
           emailSubject: em.subject,
           emailDate: em.received_at,
+          source,
         });
-
-        // Update local app reference
-        app.status = newStatus;
-        if (titleNeedsUpdate) app.job_title = analysis.jobTitle;
       }
     }
 
-    console.log(`[EmailContextAgent] Completed: ${result.appsMoved} applications moved, ${result.titlesUpgraded} titles upgraded.`);
+    console.log(
+      `[EmailContextAgent] Completed: ${result.appsMoved} moved, ${result.appsCreated} created, ${result.reviewQueued} sent to review, ${result.geminiDeferred} deferred (Gemini: ${result.geminiAnalyzed} new, ${result.geminiCached} cached).`,
+    );
     return result;
   }
+}
+
+export function isCorruptedOrPlaceholderTitle(title?: string | null, companyName?: string | null): boolean {
+  const t = (title || '').trim();
+  if (!t) return true;
+  const lower = t.toLowerCase();
+  if (lower === 'position applied' || lower === 'unknown position' || lower === 'job title' || lower.includes('position applied')) return true;
+  if (/,\s*[A-Z][a-zA-Z]{2,}$/.test(t)) return true; // Greeting artifact: "Siemens Gamesa Renewable Energy, Venkatvishaal"
+  if (/\s+(?:we will not|after careful|our talent)\b|\s+\./i.test(t)) return true;
+  const companyFirstWord = (companyName || '').trim().toLowerCase().split(/\s+/)[0];
+  if (companyFirstWord && companyFirstWord.length >= 4 && lower.startsWith(companyFirstWord)) return true;
+  if (/^[A-Z][a-z]{4,}\s+[A-Z](?:\s+[A-Z])?$/.test(t)) return true; // Personal initials name artifact: "Venkatvishaal T S"
+  return false;
 }
 
 const STATUS_DISPLAY_NAMES: Record<TargetApplicationStatus, string> = {

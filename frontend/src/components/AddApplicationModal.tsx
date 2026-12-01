@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, Check } from 'lucide-react';
 import { api } from '../api/client';
+import { EDITABLE_STATUSES } from '../status';
 
 interface Props {
   isOpen: boolean;
@@ -108,12 +109,7 @@ export default function AddApplicationModal({ isOpen, onClose, onSuccess }: Prop
                   Status
                 </label>
                 <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
-                  <option value="applied">Applied</option>
-                  <option value="screening">Screening</option>
-                  <option value="interview">Interview</option>
-                  <option value="assessment">Assessment</option>
-                  <option value="offer">Offer</option>
-                  <option value="rejected">Rejected</option>
+                  {EDITABLE_STATUSES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
                 </select>
               </div>
 

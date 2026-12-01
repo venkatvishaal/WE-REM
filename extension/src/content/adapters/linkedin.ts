@@ -1,5 +1,6 @@
 // LinkedIn adapter — extracts from linkedin.com/my-items/saved-jobs and applications
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const LINKEDIN_PATTERNS = [
   /linkedin\.com\/my-items/i,
@@ -27,10 +28,13 @@ export function extractLinkedInApplications(doc: Document): ExtractedApplication
     const dateEl = card.querySelector('time, [class*="date"], [class*="time"]');
 
     if (titleEl) {
+      const cardText = (card as HTMLElement).innerText || card.textContent || '';
+      const dates = extractDatesFromContainer(cardText, card);
       apps.push({
         jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
         statusRaw: statusEl?.textContent?.trim() || 'Applied',
-        appliedDate: dateEl?.getAttribute('datetime') || dateEl?.textContent?.trim(),
+        ...dates,
+        appliedDate: dates.appliedDate || dateEl?.getAttribute('datetime') || dateEl?.textContent?.trim(),
       });
     }
   });

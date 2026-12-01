@@ -1,6 +1,8 @@
 import { dbGet, dbRun, dbAll } from '../db/database';
 import { fetchNewMessages } from './gmail.service';
 import { parseEmail, upsertApplication, reparseStoredEmails, stripHtml } from './parser.service';
+import { emailContextAgent } from './email-agent.service';
+import { isGeminiEnabled } from './gemini-classifier.service';
 import { notifyStatusChange, notifyActionRequired, notifySyncComplete, notifyError, notifyJobEmail, notifyReconnectNeeded, dispatch } from './notification.service';
 import { getSetting, setSetting } from './user.service';
 import { candidatePortalUrl } from '../utils/workday-patterns';
@@ -8,6 +10,7 @@ import { generateId } from '../utils/crypto';
 
 const BODY_LIMIT = 4000;
 const running = new Set<string>(); // user IDs with a sync in progress
+const lastActiveSyncAttempt = new Map<string, number>(); // per-user cooldown for active-use syncs
 
 /** What we keep of an email: the first 4 KB of text plus any candidate-portal link (often only in the HTML). */
 export function storedBody(bodyText: string, bodyHtml: string): string {
@@ -48,9 +51,9 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
       if (!existingEmail) {
         emailMessageId = generateId();
         await dbRun(
-          `INSERT INTO email_messages (id, user_id, gmail_message_id, subject, sender, received_at, body_text, parsed)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (user_id, gmail_message_id) DO NOTHING`,
-          [emailMessageId, userId, msg.id, msg.subject, msg.sender, msg.receivedAt, storedBody(msg.bodyText, msg.bodyHtml)],
+          `INSERT INTO email_messages (id, user_id, gmail_message_id, thread_id, subject, sender, received_at, body_text, parsed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (user_id, gmail_message_id) DO NOTHING`,
+          [emailMessageId, userId, msg.id, msg.threadId || null, msg.subject, msg.sender, msg.receivedAt, storedBody(msg.bodyText, msg.bodyHtml)],
         );
       } else {
         emailMessageId = existingEmail.id;
@@ -60,18 +63,19 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
         const parsed = parseEmail(msg);
         if (!parsed) continue;
         emailsParsed++;
-        const result = await upsertApplication(userId, parsed, emailMessageId);
-        await dbRun('UPDATE email_messages SET parsed = 1, application_id = ? WHERE id = ? AND user_id = ?', [result.applicationId, emailMessageId, userId]);
+        const result = await upsertApplication(userId, parsed, emailMessageId, msg.threadId);
+        await dbRun('UPDATE email_messages SET parsed = 1, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, emailMessageId, userId]);
+        if (!result.applicationId) continue; // ignored, or waiting in the review queue
 
         const app = await dbGet<any>('SELECT company_name, job_title FROM applications WHERE id = ? AND user_id = ?', [result.applicationId, userId]);
         if (result.isNew) appsCreated++;
         else {
           appsUpdated++;
-          if (app && result.statusChanged && result.previousStatus) {
-            await notifyStatusChange(userId, result.applicationId, app.company_name, app.job_title, result.previousStatus, parsed.status);
+          if (app && result.statusChanged && result.previousStatus && result.newStatus) {
+            await notifyStatusChange(userId, result.applicationId, app.company_name, app.job_title, result.previousStatus, result.newStatus);
           }
         }
-        if (!app) continue;
+        if (!app || result.result === 'duplicate') continue;
 
         // Phone alert for every newly fetched job email (reparse never reaches here)
         await notifyJobEmail(userId, app.company_name, app.job_title, parsed.eventType, msg.subject, msg.receivedAt);
@@ -89,6 +93,21 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
     const reparseRes = await reparseStoredEmails(userId, true);
     appsCreated += reparseRes.appsCreated;
     appsUpdated += reparseRes.appsUpdated;
+
+    // Run Hybrid Gemini Context Agent on newly fetched / uncached emails
+    if (isGeminiEnabled() && (emailsFetched > 0 || reparseRes.total > 0)) {
+      try {
+        const agentRes = await emailContextAgent.runOnStoredEmails(userId, {
+          scope: 'unprocessed',
+          mode: 'hybrid',
+          maxGeminiCalls: 25,
+        });
+        appsCreated += agentRes.appsCreated;
+        appsUpdated += agentRes.appsMoved;
+      } catch (agentErr) {
+        console.warn('[Monitor] Agent post-sync warning:', (agentErr as any)?.message || agentErr);
+      }
+    }
 
     const latestHistoryId = (messages[0] as any)?._historyId || '';
     if (latestHistoryId) await dbRun('UPDATE users SET gmail_history_id = ? WHERE id = ?', [latestHistoryId, userId]);
@@ -156,6 +175,10 @@ async function tick(): Promise<void> {
 }
 
 export function startMonitoring(): void {
+  if (process.env.ENABLE_BACKGROUND_SYNC !== 'true') {
+    console.log('[Monitor] Background 15-min polling disabled; Gmail syncs when you open or use the app.');
+    return;
+  }
   if (timer) return;
   let busy = false;
   timer = setInterval(() => {
@@ -164,6 +187,27 @@ export function startMonitoring(): void {
     tick().catch((err) => console.error('[Monitor] Tick failed:', err)).finally(() => { busy = false; });
   }, TICK_MS);
   console.log(`[Monitor] Syncing each connected user every ${SYNC_EVERY_MS / 60000} min, one user per ${TICK_MS / 1000}s`);
+}
+
+/** Triggers a non-blocking Gmail sync when the user opens or actively returns to the app (with cooldown). */
+export async function syncOnUse(userId: string, cooldownMs = 60_000): Promise<boolean> {
+  if (running.has(userId)) return false;
+  const lastAttempt = lastActiveSyncAttempt.get(userId) || 0;
+  if (Date.now() - lastAttempt < cooldownMs) return false;
+
+  const user = await dbGet<{ gmail_tokens_enc: string | null; sync_status: string; last_synced_at: string | null }>(
+    'SELECT gmail_tokens_enc, sync_status, last_synced_at FROM users WHERE id = ?',
+    [userId],
+  );
+  if (!user?.gmail_tokens_enc || user.sync_status === 'reconnect_needed') return false;
+  if ((await getSetting(userId, 'gmail_sync_enabled')) === 'false') return false;
+
+  const lastSyncedMs = user.last_synced_at ? Date.parse(user.last_synced_at) : 0;
+  if (lastSyncedMs && Date.now() - lastSyncedMs < cooldownMs) return false;
+
+  lastActiveSyncAttempt.set(userId, Date.now());
+  runGmailSync(userId, false).catch((err) => console.error('[Monitor] On-use sync error:', err));
+  return true;
 }
 
 export function stopMonitoring(): void {
@@ -179,6 +223,6 @@ export async function getSyncStatus(userId: string) {
     gmailConnected: !!user?.gmail_tokens_enc,
     reconnectNeeded: user?.sync_status === 'reconnect_needed',
     lastError: null as string | null,
-    syncEveryMinutes: SYNC_EVERY_MS / 60000,
+    syncEveryMinutes: process.env.ENABLE_BACKGROUND_SYNC === 'true' ? SYNC_EVERY_MS / 60000 : 0,
   };
 }

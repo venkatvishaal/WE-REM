@@ -10,6 +10,7 @@ import Settings from './components/Settings';
 import CommandPalette from './components/CommandPalette';
 import AddApplicationModal from './components/AddApplicationModal';
 import Privacy from './components/Privacy';
+import ReviewQueue from './components/ReviewQueue';
 
 function AuthScreen() {
   const [loading, setLoading] = useState(false);
@@ -139,6 +140,7 @@ export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null | false>(null);
   const authenticated = auth === null ? null : !!auth;
   const [unreadCount, setUnreadCount] = useState(0);
+  const [reviewCount, setReviewCount] = useState(0);
   const [isCmdOpen, setIsCmdOpen] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
 
@@ -170,10 +172,21 @@ export default function App() {
         .list(true)
         .then(({ unreadCount }) => setUnreadCount(unreadCount))
         .catch(() => {});
+      api.reviews.count().then(({ count }) => setReviewCount(count)).catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        api.monitor.syncOnUse().catch(() => {});
+        refresh();
+      }
     };
     refresh();
+    document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(refresh, 30000);
-    return () => clearInterval(interval);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(interval);
+    };
   }, [authenticated]);
 
   // The privacy page is public: Google's consent screen links to it
@@ -206,7 +219,7 @@ export default function App() {
   return (
     <BrowserRouter>
       <div className="app-shell">
-        <Sidebar unreadCount={unreadCount} />
+        <Sidebar unreadCount={unreadCount} reviewCount={reviewCount} />
         <main className="main-content">
           {auth && (auth.reconnectNeeded || !auth.gmailConnected) && (
             <div className="card" role="alert" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', padding: 'var(--space-3) var(--space-4)', marginBottom: 'var(--space-4)', borderColor: 'var(--warning, #d97706)' }}>
@@ -226,6 +239,7 @@ export default function App() {
               <Route path="/notifications" element={<NotificationCenter onRead={() => setUnreadCount(0)} />} />
               <Route path="/settings" element={<Settings auth={auth || undefined} />} />
               <Route path="/privacy" element={<Privacy />} />
+              <Route path="/review" element={<ReviewQueue onChange={setReviewCount} />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </RouteErrorBoundary>

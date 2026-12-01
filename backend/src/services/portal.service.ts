@@ -5,29 +5,31 @@ import * as path from 'path';
 import type { BrowserContext, Page } from 'playwright';
 import { dbAll, dbGet, dbRun } from '../db/database';
 import { generateId } from '../utils/crypto';
-import { canTransitionStatus } from '../utils/workday-patterns';
-import { responseOf } from './parser.service';
+import { applyEvidence } from './evidence.service';
+import { certainPortalEvent, EventType } from '../domain/status';
 
 const PROFILE_DIR = path.resolve(__dirname, '../../data/portal-browser');
-const OPEN_STATUSES = `status NOT IN ('rejected', 'withdrawn', 'offer', 'position_filled')`;
+const OPEN_STATUSES = `status NOT IN ('rejected', 'withdrawn', 'offer', 'inactive')`;
 
 let busy: 'checking' | 'login' | null = null;
 
 // ── Status text → tracker status ───────────────────────────────
-// Order matters: "not offered" must hit rejected before "offer".
-const PORTAL_STATUS_PATTERNS: Array<[RegExp, string | null]> = [
-  [/not selected|no longer (?:under|being) consider|not (?:been )?offered|declined|unsuccessful|rejected|not moving forward/i, 'rejected'],
-  [/position (?:has been )?filled|job (?:is |has been )?closed|requisition closed|posting closed/i, 'position_filled'],
-  [/\bclosed\b/i, 'rejected'],
-  [/\boffer\b/i, 'offer'],
-  [/interview/i, 'interview'],
-  [/in consideration|under review|in review|reviewing|screening/i, 'under_review'],
-  [/submitted|application received|\bapplied\b/i, null], // no change
-];
+// Only certain wording counts here. "Offer", "Interview" and "Closed" need context and are left alone.
+const STATUS_OF_EVENT: Partial<Record<EventType, string | null>> = {
+  REJECTION_RECEIVED: 'rejected', ROLE_CLOSED: 'inactive', APPLICATION_WITHDRAWN: 'withdrawn',
+  PROCESS_ON_HOLD: 'on_hold', APPLICATION_UNDER_REVIEW: 'under_review', APPLICATION_SUBMITTED: null,
+};
+const EVENT_OF_STATUS: Record<string, EventType> = {
+  rejected: 'REJECTION_RECEIVED', inactive: 'ROLE_CLOSED', withdrawn: 'APPLICATION_WITHDRAWN',
+  on_hold: 'PROCESS_ON_HOLD', under_review: 'APPLICATION_UNDER_REVIEW',
+};
 
-/** Maps a portal's status text. undefined = no status found, null = "submitted" (no news). */
+/** Maps a portal's status text. undefined = no certain status found, null = "submitted" (no news). */
 export function portalStatusFromText(text: string): string | null | undefined {
-  for (const [re, status] of PORTAL_STATUS_PATTERNS) if (re.test(text)) return status;
+  const ev = certainPortalEvent(text);
+  if (ev && ev in STATUS_OF_EVENT) return STATUS_OF_EVENT[ev];
+  if (/in consideration|under review|in review|reviewing|screening/i.test(text)) return 'under_review';
+  if (/submitted|application received|\bapplied\b/i.test(text)) return null;
   return undefined;
 }
 
@@ -102,32 +104,21 @@ async function readPortalPage(page: Page, url: string): Promise<{ state: 'ok' | 
 }
 
 // ── Record a detected status ───────────────────────────────────
-async function recordPortalStatus(app: PortalApp, detected: string, raw: string): Promise<void> {
+async function recordPortalStatus(userId: string, app: PortalApp, detected: string, raw: string): Promise<boolean> {
   const now = new Date().toISOString();
   await dbRun(
     `INSERT INTO portal_snapshots (id, application_id, snapshot_data, verification_mode, status_detected, captured_at)
      VALUES (?, ?, ?, 'browser', ?, ?)`,
     [generateId(), app.id, JSON.stringify({ raw: raw.slice(0, 300) }), detected, now],
   );
-  if (detected === app.status || !canTransitionStatus(app.status, detected)) return;
-
-  const eventType = detected === 'under_review' ? 'status_change' : detected;
-  await dbRun(`UPDATE applications SET status = ?, last_activity_at = ?, updated_at = ?, portal_verification_mode = 'browser' WHERE id = ?`,
-    [detected, now, now, app.id]);
-  await dbRun(
-    `INSERT INTO timeline_events (id, application_id, event_type, source, title, description, metadata, occurred_at)
-     VALUES (?, ?, ?, 'portal', ?, ?, ?, ?)`,
-    [generateId(), app.id, eventType, `Portal: ${detected.replace(/_/g, ' ')}`, `Portal shows: ${raw.slice(0, 160)}`,
-      JSON.stringify({ status_to: detected }), now],
-  );
-  // The portal shows no decision date, so the response date is when we first saw it
-  const response = responseOf({ eventType, statusHint: detected });
-  if (response) {
-    await dbRun(
-      `UPDATE applications SET first_response_at = COALESCE(first_response_at, ?), last_response_type = ?, last_response_at = ? WHERE id = ?`,
-      [now, response, now, app.id],
-    );
-  }
+  const event = EVENT_OF_STATUS[detected];
+  if (!event) return false;
+  // The portal shows no decision date, so the event time is when it was first seen; seeing it again is a duplicate
+  const r = await applyEvidence(userId, {
+    source: 'portal', sourceId: `browser:${app.id}:${detected}`, event, applicationId: app.id,
+    occurredAt: now, evidence: raw.slice(0, 160), rawStatus: raw.slice(0, 80), reason: 'Candidate portal status',
+  });
+  return r.statusChanged;
 }
 
 const PORTAL_URL_FILTER = `(portal_url LIKE 'https://%/userHome' OR portal_url LIKE 'https://jobs.smartrecruiters.com/my-applications/%')`;
@@ -198,8 +189,7 @@ export async function verifyAllApplications(userId: string): Promise<{ checked: 
         checked += group.length;
         for (const [appId, { status, raw }] of matchStatusesOnPage(result.text, group)) {
           const app = group.find((a) => a.id === appId)!;
-          if (status && status !== app.status && canTransitionStatus(app.status, status)) updated++;
-          if (status) await recordPortalStatus(app, status, raw);
+          if (status && (await recordPortalStatus(userId, app, status, raw))) updated++;
         }
       } catch (err: any) {
         await setHostState(host, 'error', String(err?.message || err).slice(0, 200));

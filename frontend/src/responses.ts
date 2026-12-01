@@ -1,6 +1,6 @@
 import { type TimelineEvent } from './api/client';
 
-export type ResponseType = 'accepted' | 'moved_forward' | 'interview' | 'rejected';
+export type ResponseType = 'accepted' | 'moved_forward' | 'interview' | 'rejected' | 'closed';
 
 export const RESPONSE_META: Record<string, { label: string; color: string }> = {
   accepted: { label: 'Accepted', color: 'var(--status-offer)' },
@@ -11,7 +11,10 @@ export const RESPONSE_META: Record<string, { label: string; color: string }> = {
   screening: { label: 'Screening', color: 'var(--status-screening)' },
   assessment: { label: 'Assessment', color: 'var(--status-screening)' },
   rejected: { label: 'Rejected', color: 'var(--status-rejected)' },
-  position_filled: { label: 'Position filled', color: 'var(--status-rejected)' },
+  position_filled: { label: 'Role closed', color: 'var(--text-muted)' },
+  closed: { label: 'Role closed', color: 'var(--text-muted)' },
+  inactive: { label: 'Role closed', color: 'var(--text-muted)' },
+  under_review: { label: 'Under review', color: 'var(--status-screening)' },
   applied: { label: 'No response', color: 'var(--text-muted)' },
   none: { label: 'No response', color: 'var(--text-muted)' },
 };
@@ -21,13 +24,14 @@ export function getResponseMeta(type?: string | null): { label: string; color: s
   return RESPONSE_META[type.toLowerCase()] || RESPONSE_META.none;
 }
 
-// Mirrors responseOf() in backend/src/services/parser.service.ts
+// Mirrors responseTypeOf() in backend/src/domain/status.ts (event_type holds the event key)
 export function responseOfEvent(e: TimelineEvent): ResponseType | undefined {
-  if (e.source !== 'email') return undefined;
+  if (e.source === 'manual' || e.source === 'user') return undefined;
   if (e.event_type === 'offer') return 'accepted';
   if (e.event_type === 'interview') return 'interview';
-  if (e.event_type === 'assessment') return 'moved_forward';
-  if (e.event_type === 'rejected' || e.event_type === 'position_filled') return 'rejected';
+  if (e.event_type === 'assessment' || e.event_type === 'moved_forward' || e.event_type === 'under_review') return 'moved_forward';
+  if (e.event_type === 'rejected') return 'rejected';
+  if (e.event_type === 'inactive' || e.event_type === 'position_filled') return 'closed';
   if (e.event_type === 'status_change') {
     try {
       const to = JSON.parse(e.metadata || '{}').status_to;

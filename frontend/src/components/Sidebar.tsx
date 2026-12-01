@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   Briefcase,
   Bell,
+  ClipboardCheck,
   Settings as SettingsIcon,
   RefreshCw,
   BriefcaseBusiness,
@@ -14,9 +15,10 @@ import { api } from '../api/client';
 
 interface SidebarProps {
   unreadCount: number;
+  reviewCount?: number;
 }
 
-export default function Sidebar({ unreadCount }: SidebarProps) {
+export default function Sidebar({ unreadCount, reviewCount = 0 }: SidebarProps) {
   const [syncStatus, setSyncStatus] = useState<{ isRunning: boolean; lastSync: string | null; lastError: string | null }>({
     isRunning: false,
     lastSync: null,
@@ -86,6 +88,14 @@ export default function Sidebar({ unreadCount }: SidebarProps) {
             <span>Notifications</span>
           </div>
           {unreadCount > 0 && <span className="sidebar-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>}
+        </NavLink>
+
+        <NavLink to="/review" className={({ isActive }) => `sidebar-link${isActive ? ' active' : ''}`}>
+          <div className="sidebar-link-content">
+            <ClipboardCheck size={18} />
+            <span>Review</span>
+          </div>
+          {reviewCount > 0 && <span className="sidebar-badge" aria-label={`${reviewCount} items to review`}>{reviewCount > 99 ? '99+' : reviewCount}</span>}
         </NavLink>
 
         <div className="sidebar-section-label">System</div>

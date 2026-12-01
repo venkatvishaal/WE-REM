@@ -36,9 +36,11 @@ export interface Application {
   last_activity_at: string;
   created_at: string;
   updated_at: string;
+  moved_forward_at?: string | null;
   interview_at?: string | null;
   interview_note?: string | null;
   interview_count?: number;
+  rejected_at?: string | null;
   first_response_at?: string | null;
   last_response_type?: 'accepted' | 'moved_forward' | 'interview' | 'rejected' | null;
   last_response_at?: string | null;
@@ -46,6 +48,10 @@ export interface Application {
   days_to_last_response?: number | null;
   days_since_applied?: number;
   last_response_source?: string | null;
+  applied_at_source?: string | null;
+  applied_at_precision?: string | null;
+  status_source?: string | null;
+  needs_review?: number;
 }
 
 export interface PortalHost {
@@ -72,6 +78,32 @@ export interface TimelineEvent {
   description?: string;
   metadata?: string;
   occurred_at: string;
+  canonical_event?: string | null;
+  evidence_excerpt?: string | null;
+  confidence?: number | null;
+  reason?: string | null;
+  is_user_corrected?: number;
+}
+
+export interface ReviewItem {
+  id: string;
+  kind: 'uncertain' | 'ambiguous_status' | 'unmatched' | 'weak_match' | 'no_company';
+  source: string;
+  created_at: string;
+  event: string;
+  proposedStatus: string | null;
+  company?: string;
+  jobTitle?: string;
+  subject?: string;
+  rawStatus?: string;
+  evidence?: string;
+  reason?: string;
+  confidence?: number;
+  occurredAt?: string;
+  suggested_application_id?: string | null;
+  suggested_company?: string | null;
+  suggested_title?: string | null;
+  suggested_status?: string | null;
 }
 
 export interface Notification {
@@ -170,6 +202,13 @@ export const api = {
   },
 
   // ── Stats ─────────────────────────────────────────────────────
+  reviews: {
+    list: () => request<{ count: number; data: ReviewItem[] }>('/reviews'),
+    count: () => request<{ count: number }>('/reviews/count'),
+    resolve: (id: string, body: { action: 'confirm' | 'link' | 'create' | 'correct' | 'ignore' | 'not_job'; applicationId?: string; status?: string }) =>
+      request<{ success: boolean; applicationId?: string }>('/reviews/' + id + '/resolve', { method: 'POST', body: JSON.stringify(body) }),
+  },
+
   stats: {
     get: () => request<Stats>('/stats'),
     trends: (days = 30) => request<TrendPoint[]>(`/stats/trends?days=${days}`),
@@ -192,12 +231,18 @@ export const api = {
 
   // ── AI Context Agent ──────────────────────────────────────────
   agent: {
-    run: (options?: { scope?: 'all' | 'unprocessed'; dryRun?: boolean }) =>
+    run: (options?: { scope?: 'all' | 'unprocessed'; dryRun?: boolean; mode?: 'hybrid' | 'full'; maxGeminiCalls?: number; refreshCache?: boolean }) =>
       request<{
         success: boolean;
         totalAnalyzed: number;
         appsMoved: number;
+        appsCreated?: number;
+        datesCorrected?: number;
         titlesUpgraded: number;
+        geminiEnabled?: boolean;
+        geminiModel?: string | null;
+        geminiAnalyzed?: number;
+        geminiCached?: number;
         breakdown: Record<string, number>;
         actions: Array<{
           applicationId: string;
@@ -208,9 +253,10 @@ export const api = {
           reasoning: string;
           emailSubject: string;
           emailDate: string;
+          source?: 'rules' | 'gemini' | 'gemini-cache';
         }>;
       }>('/agent/run', { method: 'POST', body: JSON.stringify(options || {}) }),
-    status: () => request<{ distribution: Record<string, number>; hadInterviewCount: number }>('/agent/status'),
+    status: () => request<{ distribution: Record<string, number>; hadInterviewCount: number; geminiEnabled?: boolean; geminiModel?: string | null }>('/agent/status'),
   },
 
   // ── Monitor ───────────────────────────────────────────────────
@@ -221,6 +267,7 @@ export const api = {
   },
   monitor: {
     syncNow: (full = false) => request(`/monitor/sync-now?full=${full}`, { method: 'POST' }),
+    syncOnUse: () => request('/monitor/sync-now?on_use=true', { method: 'POST' }),
     reparse: () => request('/monitor/reparse', { method: 'POST' }),
     status: () =>
       request<{ isRunning: boolean; lastSync: string | null; lastError: string | null; syncEveryMinutes: number; reconnectNeeded: boolean }>('/monitor/status'),

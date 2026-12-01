@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { ah, uid } from '../middleware/auth';
 import { dbAll } from '../db/database';
 import { emailContextAgent } from '../services/email-agent.service';
+import { isGeminiEnabled, resolveGeminiModel } from '../services/gemini-classifier.service';
 
 const router = Router();
 
@@ -11,12 +12,23 @@ router.post('/run', ah(async (req: Request, res: Response) => {
   const userId = uid(req);
   const scope = req.body?.scope || 'all'; // 'all' | 'unprocessed'
   const dryRun = Boolean(req.body?.dryRun);
+  const mode = req.body?.mode === 'full' ? 'full' : 'hybrid';
+  const maxGeminiCalls = typeof req.body?.maxGeminiCalls === 'number' ? req.body.maxGeminiCalls : 40;
+  const refreshCache = Boolean(req.body?.refreshCache);
 
-  const result = await emailContextAgent.runOnStoredEmails(userId, { scope, dryRun });
+  const result = await emailContextAgent.runOnStoredEmails(userId, {
+    scope,
+    dryRun,
+    mode,
+    maxGeminiCalls,
+    refreshCache,
+  });
   res.json({
     success: true,
     scope,
     dryRun,
+    mode,
+    geminiModel: isGeminiEnabled() ? resolveGeminiModel() : null,
     ...result,
   });
 }));
@@ -57,6 +69,8 @@ router.get('/status', ah(async (req: Request, res: Response) => {
   res.json({
     distribution: counts,
     hadInterviewCount: Number(interviewedTimelineCount[0]?.count || 0),
+    geminiEnabled: isGeminiEnabled(),
+    geminiModel: isGeminiEnabled() ? resolveGeminiModel() : null,
   });
 }));
 

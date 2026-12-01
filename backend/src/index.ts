@@ -7,7 +7,7 @@ import * as crypto from 'crypto';
 
 import { initDb, closeDb, dbGet } from './db/database';
 import { getAuthUrl, exchangeCode, saveTokens, disconnectGmail } from './services/gmail.service';
-import { runGmailSync, startMonitoring, stopMonitoring, getSyncStatus } from './services/monitor.service';
+import { runGmailSync, syncOnUse, startMonitoring, stopMonitoring, getSyncStatus } from './services/monitor.service';
 import { rebuildFromEmails } from './services/parser.service';
 import { upsertUser, deleteUser } from './services/user.service';
 import { handleTelegramUpdate } from './services/notification.service';
@@ -17,6 +17,7 @@ import applicationsRouter from './routes/applications';
 import notificationsRouter from './routes/notifications';
 import statsRouter from './routes/stats';
 import settingsRouter from './routes/settings';
+import reviewsRouter from './routes/reviews';
 import extensionRouter from './routes/extension';
 import agentRouter from './routes/agent';
 
@@ -96,6 +97,9 @@ app.get('/api/auth/status', ah(async (req, res) => {
     'SELECT email, gmail_tokens_enc IS NOT NULL AS gmail_connected, sync_status, telegram_chat_id IS NOT NULL AS telegram_connected FROM users WHERE id = ?',
     [uid(req)],
   );
+  if (user.gmail_connected && user.sync_status !== 'reconnect_needed') {
+    syncOnUse(uid(req)).catch(() => {});
+  }
   res.json({
     authenticated: true,
     email: user.email,
@@ -120,6 +124,11 @@ app.delete('/api/account', ah(async (req, res) => {
 
 app.post('/api/monitor/sync-now', ah(async (req, res) => {
   const forceFull = req.query.full === 'true' || req.body?.full === true;
+  if (req.query.on_use === 'true') {
+    const started = await syncOnUse(uid(req), 120_000);
+    res.json({ message: started ? 'Sync started' : 'Recently synced', started });
+    return;
+  }
   runGmailSync(uid(req), forceFull).catch(console.error);
   res.json({ message: 'Sync started', forceFull });
 }));
@@ -140,6 +149,7 @@ app.use('/api/applications', applicationsRouter);
 app.use('/api/notifications', notificationsRouter);
 app.use('/api/stats', statsRouter);
 app.use('/api/settings', settingsRouter);
+app.use('/api/reviews', reviewsRouter);
 if (process.env.ENABLE_PORTAL_CHECKS === 'true') {
   app.use('/api/portal', require('./routes/portal').default);
 }
@@ -166,9 +176,16 @@ async function bootstrap() {
     console.log(`[Server] Job Tracker API on http://localhost:${PORT}`);
     startMonitoring();
   });
-  const shutdown = () => { stopMonitoring(); closeDb().finally(() => process.exit(0)); };
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopMonitoring();
+    closeDb().finally(() => process.exit(0));
+  };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
+  process.on('SIGBREAK', shutdown);
 }
 
 export default app;

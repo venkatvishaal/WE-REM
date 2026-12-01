@@ -1,6 +1,7 @@
 import { type TimelineEvent } from '../api/client';
 import { formatDistanceToNow, format, parseISO, differenceInCalendarDays } from 'date-fns';
 import { RESPONSE_META, responseOfEvent } from '../responses';
+import { SOURCE_LABELS } from '../status';
 
 interface Props {
   events: TimelineEvent[];
@@ -16,7 +17,12 @@ const EVENT_DOT_COLORS: Record<string, string> = {
   assessment: 'var(--warning)',
   offer: 'var(--status-offer)',
   rejected: 'var(--status-rejected)',
-  position_filled: 'var(--status-rejected)',
+  position_filled: 'var(--text-muted)',
+  inactive: 'var(--text-muted)',
+  under_review: 'var(--status-screening)',
+  moved_forward: 'var(--status-screening)',
+  withdrawn: 'var(--text-muted)',
+  on_hold: 'var(--text-muted)',
   default: 'var(--text-muted)',
 };
 
@@ -84,6 +90,16 @@ export default function Timeline({ events, appliedAt }: Props) {
                   {event.description}
                 </div>
               )}
+              {event.evidence_excerpt && event.evidence_excerpt !== event.description && (
+                <div className="timeline-sub" style={{ marginTop: 2, fontStyle: 'italic' }}>
+                  “{event.evidence_excerpt}”
+                </div>
+              )}
+              <div className="text-caption" style={{ marginTop: 2, color: 'var(--text-muted)' }}>
+                {SOURCE_LABELS[event.source] || event.source}
+                {event.is_user_corrected ? ' · confirmed by you' : event.source === 'user' || event.source === 'manual' ? '' : ' · automatic'}
+                {typeof event.confidence === 'number' ? ` · ${Math.round(event.confidence * 100)}% sure` : ''}
+              </div>
             </div>
           </div>
         );

@@ -2,6 +2,8 @@ import { Router, Request, Response } from 'express';
 import { dbAll, dbGet, dbRun } from '../db/database';
 import { generateId } from '../utils/crypto';
 import { ah, uid } from '../middleware/auth';
+import { applyEvidence, recordFeedback } from '../services/evidence.service';
+import { toStatus } from '../domain/status';
 
 const router = Router();
 
@@ -13,6 +15,7 @@ const APP_SELECT = `SELECT a.*,
   (SELECT occurred_at FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview' ORDER BY occurred_at DESC LIMIT 1) AS interview_at,
   (SELECT COALESCE(description, title) FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview' ORDER BY occurred_at DESC LIMIT 1) AS interview_note,
   (SELECT COUNT(*) FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview') AS interview_count,
+  (SELECT occurred_at FROM timeline_events t WHERE t.application_id = a.id AND t.event_type IN ('rejected', 'position_filled', 'inactive', 'withdrawn') ORDER BY occurred_at DESC LIMIT 1) AS rejected_at,
   ${days('a.first_response_at')} AS days_to_first_response,
   ${days('a.last_response_at')} AS days_to_last_response,
   ${days('now()')} AS days_since_applied,
@@ -34,8 +37,8 @@ router.get('/', ah(async (req: Request, res: Response) => {
   const conditions: string[] = ['a.user_id = ?'];
   const params: unknown[] = [uid(req)];
 
-  if (status === 'interviewed') {
-    conditions.push(`(a.status = 'interviewed' OR EXISTS (SELECT 1 FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview'))`);
+  if (status === 'interview' || status === 'interviewed') {
+    conditions.push(`a.status IN ('interview', 'interviewed')`);
   } else if (status && status !== 'all') {
     conditions.push('a.status = ?');
     params.push(status);
@@ -86,11 +89,12 @@ router.post('/', ah(async (req: Request, res: Response) => {
   await dbRun(
     `INSERT INTO applications
       (id, user_id, company_name, job_title, requisition_id, portal_url, portal_tenant,
-       status, location, job_type, salary_range, notes, applied_at, last_activity_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       status, location, job_type, salary_range, notes, applied_at, last_activity_at, created_at, updated_at,
+       status_source, status_at, applied_at_source, applied_at_precision)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'user', ?, 'user', 'date')`,
     [id, uid(req), company_name, job_title, requisition_id || null, portal_url || null,
-     portal_tenant || null, status, location || null, job_type || null,
-     salary_range || null, notes || null, appliedDate, appliedDate, now, now],
+     portal_tenant || null, toStatus(String(status)) || 'applied', location || null, job_type || null,
+     salary_range || null, notes || null, appliedDate, appliedDate, now, now, appliedDate],
   );
 
   await dbRun(
@@ -110,7 +114,14 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
     return;
   }
 
-  const allowedFields = ['company_name', 'job_title', 'requisition_id', 'portal_url', 'portal_tenant', 'status', 'location', 'job_type', 'salary_range', 'notes'];
+  // Status changes go through the evidence pipeline as an audited user correction
+  const newStatus = req.body.status !== undefined ? toStatus(String(req.body.status)) : undefined;
+  if (req.body.status !== undefined && !newStatus) {
+    res.status(400).json({ error: `Unknown status "${req.body.status}"` });
+    return;
+  }
+
+  const allowedFields = ['company_name', 'job_title', 'requisition_id', 'portal_url', 'portal_tenant', 'location', 'job_type', 'salary_range', 'notes'];
   const setClauses: string[] = [];
   const values: unknown[] = [];
   for (const field of allowedFields) {
@@ -120,22 +131,36 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
     }
   }
 
-  if (setClauses.length === 0) {
+  if (setClauses.length === 0 && !newStatus) {
     res.status(400).json({ error: 'No valid fields to update' });
     return;
   }
 
   const now = new Date().toISOString();
-  setClauses.push('updated_at = ?', 'last_activity_at = ?');
-  values.push(now, now, req.params.id, uid(req));
-  await dbRun(`UPDATE applications SET ${setClauses.join(', ')} WHERE id = ? AND user_id = ?`, values);
+  if (setClauses.length) {
+    setClauses.push('updated_at = ?');
+    values.push(now, req.params.id, uid(req));
+    await dbRun(`UPDATE applications SET ${setClauses.join(', ')} WHERE id = ? AND user_id = ?`, values);
+  }
 
-  if (req.body.status && req.body.status !== existing.status) {
-    await dbRun(
-      `INSERT INTO timeline_events (id, application_id, event_type, source, title, description, occurred_at)
-       VALUES (?, ?, 'status_change', 'manual', 'Status Updated', ?, ?)`,
-      [generateId(), req.params.id, `Status changed from ${existing.status} to ${req.body.status}`, now],
-    );
+  if (newStatus && newStatus !== existing.status) {
+    await applyEvidence(uid(req), {
+      source: 'user', sourceId: `user:${now}`, event: 'USER_CORRECTION', status: newStatus, applicationId: existing.id,
+      occurredAt: now, reason: `Changed by you from ${existing.status} to ${newStatus}`,
+    });
+    // An automatic status the user overrode becomes a lesson for that user's agent
+    if (existing.status_source && existing.status_source !== 'user') {
+      const last = await dbGet<{ description: string | null; evidence_excerpt: string | null; canonical_event: string | null }>(
+        `SELECT description, evidence_excerpt, canonical_event FROM timeline_events WHERE application_id = ? AND source = ? ORDER BY occurred_at DESC LIMIT 1`,
+        [existing.id, existing.status_source],
+      );
+      if (last) {
+        await recordFeedback(uid(req), {
+          source: existing.status_source, text: [last.description, last.evidence_excerpt].filter(Boolean).join(' — ') || existing.company_name,
+          predicted: last.canonical_event || existing.status, actualStatus: newStatus,
+        });
+      }
+    }
   }
 
   res.json(await dbGet(`${APP_SELECT} WHERE a.id = ? AND a.user_id = ?`, [req.params.id, uid(req)]));

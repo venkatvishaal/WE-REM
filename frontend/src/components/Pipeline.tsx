@@ -5,10 +5,13 @@ interface PipelineProps {
 
 const STAGES = [
   { key: 'applied', label: 'Applied', color: 'var(--status-applied)' },
-  { key: 'screening', label: 'Screening', color: 'var(--status-screening)' },
+  { key: 'under_review', label: 'Under review', color: 'var(--status-screening)' },
+  { key: 'assessment', label: 'Assessment', color: 'var(--warning)' },
+  { key: 'moved_forward', label: 'Moved forward', color: 'var(--status-screening)' },
   { key: 'interview', label: 'Interview', color: 'var(--status-interview)' },
   { key: 'offer', label: 'Offer', color: 'var(--status-offer)' },
   { key: 'rejected', label: 'Rejected', color: 'var(--status-rejected)' },
+  { key: 'inactive', label: 'Role closed', color: 'var(--text-muted)' },
 ];
 
 export default function Pipeline({ byStatus, total }: PipelineProps) {

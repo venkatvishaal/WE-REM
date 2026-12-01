@@ -1,5 +1,6 @@
 // Generic ATS adapters — Greenhouse, Lever, Ashby, iCIMS, Taleo, etc.
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 interface ATSConfig {
   name: string;
@@ -117,11 +118,14 @@ export function extractATSApplications(doc: Document, config: ATSConfig): Extrac
     const locationEl = config.selectors.location ? card.querySelector(config.selectors.location) : null;
 
     if (titleEl) {
+      const cardText = (card as HTMLElement).innerText || card.textContent || '';
+      const dates = extractDatesFromContainer(cardText, card);
       apps.push({
         jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
         statusRaw: statusEl?.textContent?.trim() || 'Unknown',
         requisitionId: reqIdEl?.textContent?.trim(),
-        appliedDate: dateEl?.textContent?.trim(),
+        ...dates,
+        appliedDate: dates.appliedDate || dateEl?.textContent?.trim(),
         location: locationEl?.textContent?.trim(),
       });
     }

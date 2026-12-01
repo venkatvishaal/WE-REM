@@ -1,5 +1,6 @@
 // Workday adapter — extracts applications from *.myworkdayjobs.com/*/userHome
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const WORKDAY_PATTERNS = [
   /\.wd\d+\.myworkdayjobs\.com/i,
@@ -41,11 +42,14 @@ export function extractWorkdayApplications(doc: Document): ExtractedApplication[
       );
 
       if (titleEl) {
+        const cardText = (card as HTMLElement).innerText || card.textContent || '';
+        const dates = extractDatesFromContainer(cardText, card);
         apps.push({
           jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
           statusRaw: statusEl?.textContent?.trim() || 'Unknown',
           requisitionId: reqIdEl?.textContent?.trim()?.replace(/^(Req|Job)\s*#?:?\s*/i, ''),
-          appliedDate: dateEl?.textContent?.trim(),
+          ...dates,
+          appliedDate: dates.appliedDate || dateEl?.textContent?.trim(),
         });
       }
     });
@@ -53,7 +57,7 @@ export function extractWorkdayApplications(doc: Document): ExtractedApplication[
 
   // Fallback: parse raw text using line-by-line heuristics
   if (apps.length === 0) {
-    const pageText = doc.body.innerText;
+    const pageText = doc.body?.innerText || doc.body?.textContent || '';
     const lines = pageText.split('\n').map(l => l.trim()).filter(Boolean);
     let currentTitle = '';
     for (let i = 0; i < lines.length; i++) {
@@ -66,11 +70,14 @@ export function extractWorkdayApplications(doc: Document): ExtractedApplication[
       if (currentTitle && /applied|submitted|inactive|rejected|interview|offer|under review|in review|closed|archived|not selected|screening/i.test(line)) {
         const existing = apps.find(a => a.jobTitle === currentTitle);
         if (!existing) {
-          const reqMatch = lines.slice(Math.max(0, i - 3), i + 3).join(' ').match(/(?:Req|Job|Ref|ID)\s*#?:?\s*([A-Z0-9\-]{3,})/i);
+          const contextText = lines.slice(Math.max(0, i - 3), i + 4).join('\n');
+          const reqMatch = contextText.match(/(?:Req|Job|Ref|ID)\s*#?:?\s*([A-Z0-9\-]{3,})/i);
+          const dates = extractDatesFromContainer(contextText);
           apps.push({
             jobTitle: currentTitle,
             statusRaw: line,
             requisitionId: reqMatch?.[1],
+            ...dates,
           });
         }
         currentTitle = '';

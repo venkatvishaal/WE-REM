@@ -1,5 +1,6 @@
 // Google Careers adapter — extracts from google.com/about/careers/applications
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const GOOGLE_PATTERNS = [
   /google\.com\/about\/careers/i,
@@ -24,9 +25,12 @@ export function extractGoogleApplications(doc: Document): ExtractedApplication[]
       const locationEl = card.querySelector('[class*="location"], [class*="office"]');
 
       if (titleEl) {
+        const cardText = (card as HTMLElement).innerText || card.textContent || '';
+        const dates = extractDatesFromContainer(cardText, card);
         apps.push({
           jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
           statusRaw: statusEl?.textContent?.trim() || 'Submitted',
+          ...dates,
           location: locationEl?.textContent?.trim(),
         });
       }
@@ -35,7 +39,7 @@ export function extractGoogleApplications(doc: Document): ExtractedApplication[]
 
   // Fallback: text parsing
   if (apps.length === 0) {
-    const text = doc.body.innerText;
+    const text = doc.body?.innerText || doc.body?.textContent || '';
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
     let title = '';
     for (const line of lines) {

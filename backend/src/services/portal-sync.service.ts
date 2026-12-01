@@ -1,10 +1,14 @@
-// Portal Sync Service — ingests application data from the browser extension
-// and matches it against existing tracked applications.
-import { dbAll, dbGet, dbRun } from '../db/database';
+// Portal Sync Service — turns what the browser extension saw on a career portal into evidence.
+// Certain wording is mapped by rules; anything that needs context ("Claim offer", "Offer", "Interview",
+// "In process") is judged by the agent with the card text; without the agent it waits in the review queue.
+import * as crypto from 'crypto';
+import { dbGet, dbRun } from '../db/database';
 import { generateId } from '../utils/crypto';
-import { canTransitionStatus, formatTenantName } from '../utils/workday-patterns';
+import { formatTenantName } from '../utils/workday-patterns';
 import { notifyStatusChange, dispatch } from './notification.service';
-import { responseOf } from './parser.service';
+import { applyEvidence, Evidence, EvidenceResult, AUTO_APPLY_CONFIDENCE } from './evidence.service';
+import { certainPortalEvent, EventType, STATUS_LABELS, Status } from '../domain/status';
+import { classifyPortalObservation, isGeminiEnabled, ClassifierUnavailable } from './gemini-classifier.service';
 
 // ── Types ──────────────────────────────────────────────────────
 export interface ExtensionApplication {
@@ -12,7 +16,15 @@ export interface ExtensionApplication {
   requisitionId?: string;
   statusRaw: string;
   normalizedStatus?: string;
+  /** Which kind of element the status text came from; buttons/links are actions, not statuses. */
+  statusElement?: 'status_field' | 'badge' | 'button' | 'link' | 'text';
+  /** Visible text of the card/row (≤1500 chars) so the agent can judge wording in context. */
+  context?: string;
   appliedDate?: string;
+  updatedDate?: string;
+  movedForwardDate?: string;
+  interviewDate?: string;
+  rejectedDate?: string;
   location?: string;
   portalUrl?: string;
 }
@@ -24,77 +36,189 @@ export interface SyncPayload {
   applications: ExtensionApplication[];
 }
 
+export type SyncAction = 'created' | 'updated' | 'duplicate' | 'recorded' | 'review_required' | 'ignored';
+
 export interface SyncResult {
   matched: number;
   updated: number;
   unmatched: number;
   newlyImported: number;
+  review: number;
   details: Array<{
     jobTitle: string;
-    action: 'matched' | 'updated' | 'imported' | 'unmatched';
+    action: SyncAction;
     previousStatus?: string;
     newStatus?: string;
+    statusRaw?: string;
+    reason?: string;
   }>;
 }
 
-// ── Status Normalization ────────────────────────────────────────
-const PORTAL_STATUS_RULES: Array<[RegExp, string]> = [
-  // Specific closed / filled first
-  [/position (?:has been )?filled|job (?:is |has been )?closed|requisition closed|posting closed/i, 'position_filled'],
-  // Rejections / Inactive
-  [/not selected|no longer (?:under |being )?consider|not (?:been )?offered|declined|unsuccessful/i, 'rejected'],
-  [/rejected|not moving forward|not proceed|regret to inform|unable to offer/i, 'rejected'],
-  [/inactive|archived|\bclosed\b|expired|cancelled|not shortlisted/i, 'rejected'],
-  [/withdrawn|withdrew|retracted/i, 'withdrawn'],
-  // Positive progressions
-  [/\boffer\b|offer extended|offer accepted|conditional offer/i, 'offer'],
-  [/interview|phone screen|video call|on-?site|virtual interview|meet the team/i, 'interview'],
-  [/assessment|test|coding challenge|technical evaluation|aptitude|online test/i, 'assessment'],
-  [/screening|recruiter review|initial review|pre-screen/i, 'screening'],
-  [/in consideration|under review|in review|reviewing|in process|being reviewed/i, 'under_review'],
-  [/received|submitted|applied|application received|new|in progress/i, 'applied'],
-  [/acknowledged|confirmed|thank you/i, 'acknowledged'],
-];
-
+// ── Status wording ─────────────────────────────────────────────
+/** Rule-only reading of portal wording (certain cases only); used by /normalize-status and tests. */
 export function normalizePortalStatus(rawText: string): string | undefined {
-  const text = rawText.trim();
-  if (!text) return undefined;
-  for (const [regex, status] of PORTAL_STATUS_RULES) {
-    if (regex.test(text)) return status;
+  const ev = certainPortalEvent(rawText);
+  if (ev === null) return 'not_a_status';
+  if (!ev) return undefined;
+  return ({ REJECTION_RECEIVED: 'rejected', APPLICATION_WITHDRAWN: 'withdrawn', ROLE_CLOSED: 'inactive', PROCESS_ON_HOLD: 'on_hold',
+    APPLICATION_SUBMITTED: 'applied', APPLICATION_UNDER_REVIEW: 'under_review' } as Record<string, string>)[ev];
+}
+
+/** Stable key of one observed row: same page + role + wording = same observation (sync is idempotent). */
+export function observationKey(payload: SyncPayload, app: ExtensionApplication): string {
+  let host = '';
+  try { host = new URL(app.portalUrl || payload.sourceUrl).host; } catch { /* keep empty */ }
+  const parts = [host, app.requisitionId || '', app.jobTitle.toLowerCase().replace(/\s+/g, ' ').trim(), app.statusRaw.trim().toLowerCase()];
+  return 'portal:' + crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 24);
+}
+
+interface Judged { event: EventType; confidence?: number; evidence?: string; reason?: string; modelVersion?: string; recordOnly?: boolean }
+
+/** Decides what the status text means: rules when certain, the agent when it needs context, review otherwise. */
+async function judgeStatus(userId: string, payload: SyncPayload, app: ExtensionApplication): Promise<Judged> {
+  const isAction = app.statusElement === 'button' || app.statusElement === 'link';
+  const certain = certainPortalEvent(app.statusRaw, { isAction });
+  if (certain) return { event: certain, evidence: app.statusRaw, reason: 'Portal status field' };
+
+  if (isGeminiEnabled()) {
+    try {
+      const v = await classifyPortalObservation({
+        userId, pageUrl: app.portalUrl || payload.sourceUrl, platform: payload.platform, company: payload.companyHint,
+        jobTitle: app.jobTitle, rawStatus: app.statusRaw, statusElement: app.statusElement, context: app.context,
+      });
+      if (v) {
+        return {
+          event: v.event, confidence: v.confidence, evidence: v.evidence.map((e) => e.text).join(' · '),
+          reason: v.downgraded ? `${v.reason} [${v.downgraded}]` : v.reason, modelVersion: `${v.model}/${v.promptVersion}`,
+        };
+      }
+    } catch (err) {
+      if (!(err instanceof ClassifierUnavailable)) throw err;
+      // fall through: no guessing while the agent is down
+    }
   }
-  return undefined;
+  // A button/promo ("Claim offer") on a listed application only records the row; real ambiguity goes to review
+  if (certain === null) return { event: 'STATUS_UNCLEAR', recordOnly: true, reason: `"${app.statusRaw}" is an action or promotion, not a status` };
+  return { event: 'STATUS_UNCLEAR', reason: `Portal wording "${app.statusRaw}" needs a decision` };
 }
 
-// ── Fuzzy Title Matching ────────────────────────────────────────
-function normalizeTitle(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+/** One portal row → evidence events in date order (applied, interview/advance milestones, then the status). */
+async function rowToEvidence(userId: string, payload: SyncPayload, app: ExtensionApplication, company?: string): Promise<Evidence[]> {
+  const key = observationKey(payload, app);
+  const applied = parseDateToIsoTimestamp(app.appliedDate) || undefined;
+  const updated = parseDateToIsoTimestamp(app.updatedDate) || undefined;
+  const base = {
+    source: 'portal' as const, company, jobTitle: app.jobTitle, requisitionId: app.requisitionId, location: app.location,
+    portalUrl: app.portalUrl || payload.sourceUrl, portalTenant: payload.platform ? formatTenantName(payload.platform) : undefined,
+    rawStatus: app.statusRaw, appliedAt: applied,
+  };
+  const out: Evidence[] = [];
+  if (applied) out.push({ ...base, sourceId: `${key}:applied`, event: 'APPLICATION_SUBMITTED', occurredAt: applied, evidence: `Applied ${app.appliedDate}` });
+  const moved = parseDateToIsoTimestamp(app.movedForwardDate);
+  if (moved) out.push({ ...base, sourceId: `${key}:moved`, event: 'STAGE_ADVANCED', occurredAt: moved, evidence: `Moved forward ${app.movedForwardDate}` });
+  const interview = parseDateToIsoTimestamp(app.interviewDate);
+  if (interview) out.push({ ...base, sourceId: `${key}:interview`, event: 'INTERVIEW_SCHEDULED', occurredAt: interview, evidence: `Interview ${app.interviewDate}` });
+
+  const judged = await judgeStatus(userId, payload, app);
+  const statusAt = (judged.event === 'REJECTION_RECEIVED' && parseDateToIsoTimestamp(app.rejectedDate)) || updated ||
+    (judged.event === 'APPLICATION_SUBMITTED' ? applied : undefined) || new Date().toISOString();
+  if (!(judged.event === 'APPLICATION_SUBMITTED' && applied)) {
+    out.push({ ...base, sourceId: key, event: judged.event, occurredAt: statusAt, confidence: judged.confidence,
+      evidence: judged.evidence || app.statusRaw, reason: judged.reason, modelVersion: judged.modelVersion, recordOnly: judged.recordOnly });
+  }
+  return out;
 }
 
-function titleSimilarity(a: string, b: string): number {
-  const na = normalizeTitle(a);
-  const nb = normalizeTitle(b);
-  if (na === nb) return 1.0;
-  // Jaccard similarity on word sets
-  const setA = new Set(na.split(' '));
-  const setB = new Set(nb.split(' '));
-  const intersection = new Set([...setA].filter(x => setB.has(x)));
-  const union = new Set([...setA, ...setB]);
-  return union.size > 0 ? intersection.size / union.size : 0;
+/** Applies one portal row; returns the decisive result (the status event's, else the last one's). */
+async function applyRow(userId: string, payload: SyncPayload, app: ExtensionApplication, company?: string): Promise<{ r: EvidenceResult; key: string }> {
+  const evidence = await rowToEvidence(userId, payload, app, company);
+  let decisive: EvidenceResult = { result: 'ignored', statusChanged: false };
+  let applicationId: string | undefined;
+  let created = false;
+  for (const ev of evidence) {
+    const r = await applyEvidence(userId, applicationId ? { ...ev, applicationId } : ev);
+    if (r.applicationId) applicationId = r.applicationId;
+    if (r.result === 'created') created = true;
+    if (r.result !== 'duplicate' || decisive.result === 'ignored') decisive = r;
+  }
+  if (created && decisive.result !== 'review_required') decisive = { ...decisive, result: 'created', applicationId };
+  const key = observationKey(payload, app);
+  if (applicationId) {
+    await dbRun(
+      `INSERT INTO portal_snapshots (id, application_id, snapshot_data, verification_mode, status_detected, observation_key, captured_at)
+       VALUES (?, ?, ?, 'extension', ?, ?, ?) ON CONFLICT DO NOTHING`,
+      [generateId(), applicationId, JSON.stringify({ statusRaw: app.statusRaw, statusElement: app.statusElement, sourceUrl: payload.sourceUrl }).slice(0, 2000),
+        decisive.newStatus || null, key, new Date().toISOString()],
+    );
+  }
+  return { r: { ...decisive, applicationId: applicationId || decisive.applicationId }, key };
 }
 
-// ── Host extraction ─────────────────────────────────────────────
-function extractHost(url: string): string {
-  try { return new URL(url).hostname; } catch { return ''; }
+// ── Sync from extension ─────────────────────────────────────────
+export async function syncExtensionApplications(userId: string, payload: SyncPayload): Promise<SyncResult> {
+  const result: SyncResult = { matched: 0, updated: 0, unmatched: 0, newlyImported: 0, review: 0, details: [] };
+  for (const app of payload.applications.slice(0, 200)) {
+    if (!app?.jobTitle || typeof app.statusRaw !== 'string') continue;
+    const { r } = await applyRow(userId, payload, app, payload.companyHint?.trim() || undefined);
+    const action: SyncAction = r.result;
+    if (action === 'created') result.newlyImported++;
+    else if (action === 'updated') { result.updated++; result.matched++; }
+    else if (action === 'recorded' || action === 'duplicate') result.matched++;
+    else if (action === 'review_required') result.review++;
+    else result.unmatched++;
+    result.details.push({
+      jobTitle: app.jobTitle, action, statusRaw: app.statusRaw,
+      previousStatus: r.previousStatus, newStatus: r.newStatus,
+    });
+
+    if (r.applicationId && action === 'updated' && r.statusChanged && r.previousStatus && r.newStatus) {
+      const row = await dbGet<{ company_name: string }>('SELECT company_name FROM applications WHERE id = ?', [r.applicationId]);
+      await notifyStatusChange(userId, r.applicationId, row?.company_name || payload.companyHint || '', app.jobTitle, r.previousStatus, r.newStatus);
+    }
+    if (r.applicationId && action === 'created') {
+      await dispatch(userId, {
+        applicationId: r.applicationId, type: 'status_change', title: 'New application from portal',
+        body: `${app.jobTitle} — ${STATUS_LABELS[(r.newStatus || 'applied') as Status]} (${payload.platform})`,
+      });
+    }
+  }
+  await dbRun(
+    `INSERT INTO sync_log (id, user_id, sync_type, status, apps_created, apps_updated, completed_at) VALUES (?, ?, 'extension', 'success', ?, ?, ?)`,
+    [generateId(), userId, result.newlyImported, result.updated, new Date().toISOString()],
+  );
+  return result;
 }
 
-function parseDateToIsoDate(rawDate?: string): string | null {
+/** Manual import of one row from the popup; idempotent (same row twice = duplicate, not a second application). */
+export async function importExtensionApplication(
+  userId: string,
+  data: ExtensionApplication & { companyName: string },
+): Promise<{ applicationId?: string; action: SyncAction }> {
+  const payload: SyncPayload = { sourceUrl: data.portalUrl || '', platform: 'extension', companyHint: data.companyName, applications: [data] };
+  const { r } = await applyRow(userId, payload, data, data.companyName?.trim() || undefined);
+  return { applicationId: r.applicationId, action: r.result };
+}
+
+export function parseDateToIsoDate(rawDate?: string): string | null {
   if (!rawDate) return null;
+  const trimmed = rawDate.replace(/(\d+)(st|nd|rd|th)\b/gi, '$1').trim();
+  const dmy = trimmed.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/);
+  if (dmy) {
+    const p1 = Number(dmy[1]);
+    const p2 = Number(dmy[2]);
+    const year = Number(dmy[3]);
+    // DD-MM-YYYY / DD/MM/YYYY unless second segment > 12 (MM/DD/YYYY)
+    const [day, month] = p1 > 12 ? [p1, p2] : p2 > 12 ? [p2, p1] : [p1, p2];
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
   try {
-    const d = new Date(rawDate);
+    const withYear = /\d{4}/.test(trimmed) ? trimmed : `${trimmed}, ${new Date().getFullYear()}`;
+    const parsedMs = /^\d{4}-\d{2}-\d{2}$/.test(withYear)
+      ? Date.parse(`${withYear}T12:00:00Z`)
+      : Date.parse(`${withYear} 12:00:00 UTC`);
+    const d = new Date(Number.isNaN(parsedMs) ? withYear : parsedMs);
     if (!isNaN(d.getTime())) {
       return d.toISOString().slice(0, 10);
     }
@@ -102,213 +226,9 @@ function parseDateToIsoDate(rawDate?: string): string | null {
   return null;
 }
 
-// ── Core Sync Logic ─────────────────────────────────────────────
-export async function syncExtensionApplications(userId: string, payload: SyncPayload): Promise<SyncResult> {
-  const result: SyncResult = { matched: 0, updated: 0, unmatched: 0, newlyImported: 0, details: [] };
-  const now = new Date().toISOString();
-  const host = extractHost(payload.sourceUrl);
-  const claimedDbIds = new Set<string>();
-
-  // Get all user applications for matching
-  const dbApps = await dbAll<{
-    id: string; company_name: string; job_title: string;
-    requisition_id: string | null; portal_url: string | null;
-    portal_tenant: string | null; status: string; applied_at: string;
-  }>(
-    'SELECT id, company_name, job_title, requisition_id, portal_url, portal_tenant, status, applied_at FROM applications WHERE user_id = ?',
-    [userId],
-  );
-
-  for (const extApp of payload.applications) {
-    const detectedStatus = extApp.normalizedStatus || normalizePortalStatus(extApp.statusRaw);
-
-    // ── Tier 1: Match by requisition ID ────────────────────────
-    let match = extApp.requisitionId
-      ? dbApps.find(a => !claimedDbIds.has(a.id) && a.requisition_id && a.requisition_id.toLowerCase() === extApp.requisitionId!.toLowerCase())
-      : undefined;
-
-    // ── Tier 2: Match by portal host + job title ───────────────
-    if (!match && host) {
-      match = dbApps.find(a =>
-        !claimedDbIds.has(a.id) &&
-        a.portal_url && extractHost(a.portal_url) === host &&
-        titleSimilarity(a.job_title, extApp.jobTitle) >= 0.75,
-      );
-    }
-
-    // ── Tier 3: Match by company hint + job title ──────────────
-    if (!match && payload.companyHint) {
-      const companyLower = payload.companyHint.toLowerCase();
-      match = dbApps.find(a =>
-        !claimedDbIds.has(a.id) &&
-        (a.company_name.toLowerCase().includes(companyLower) || companyLower.includes(a.company_name.toLowerCase())) &&
-        titleSimilarity(a.job_title, extApp.jobTitle) >= 0.75,
-      );
-    }
-
-    // ── Tier 4: Broad title match across all apps ──────────────
-    if (!match) {
-      const candidates = dbApps
-        .filter(a => !claimedDbIds.has(a.id))
-        .map(a => ({ app: a, sim: titleSimilarity(a.job_title, extApp.jobTitle) }))
-        .filter(c => c.sim >= 0.85)
-        .sort((a, b) => b.sim - a.sim);
-      if (candidates.length === 1) match = candidates[0].app;
-    }
-
-    // ── Tier 5: Match generic "Position Applied" by company + applied date (STRICT date match) ──
-    if (!match) {
-      const companyQuery = (payload.companyHint || host || '').toLowerCase();
-      const extIsoDate = parseDateToIsoDate(extApp.appliedDate);
-
-      match = dbApps.find(a => {
-        if (claimedDbIds.has(a.id)) return false;
-        const isGeneric = a.job_title === 'Position Applied' || a.job_title.toLowerCase().includes('position applied');
-        if (!isGeneric) return false;
-        const compLower = a.company_name.toLowerCase();
-        const companyMatch = companyQuery && (compLower.includes(companyQuery) || companyQuery.includes(compLower));
-        if (!companyMatch) return false;
-
-        // Date MUST match within 3 days
-        if (extIsoDate && a.applied_at) {
-          const aIso = a.applied_at.slice(0, 10);
-          const diffMs = Math.abs(new Date(aIso).getTime() - new Date(extIsoDate).getTime());
-          return diffMs <= 3 * 24 * 3600 * 1000;
-        }
-        return false;
-      });
-    }
-
-    if (match) {
-      claimedDbIds.add(match.id);
-      result.matched++;
-
-      // Upgrade placeholder title "Position Applied" to the real role!
-      if (
-        (match.job_title === 'Position Applied' || match.job_title.toLowerCase().includes('position applied')) &&
-        extApp.jobTitle &&
-        extApp.jobTitle !== 'Position Applied'
-      ) {
-        await dbRun('UPDATE applications SET job_title = ?, updated_at = ? WHERE id = ?', [extApp.jobTitle, now, match.id]);
-        match.job_title = extApp.jobTitle;
-      }
-
-      // Upgrade requisition ID if missing
-      if (!match.requisition_id && extApp.requisitionId) {
-        await dbRun('UPDATE applications SET requisition_id = ?, updated_at = ? WHERE id = ?', [extApp.requisitionId, now, match.id]);
-        match.requisition_id = extApp.requisitionId;
-      }
-
-      // Record portal snapshot
-      await dbRun(
-        `INSERT INTO portal_snapshots (id, application_id, snapshot_data, verification_mode, status_detected, captured_at)
-         VALUES (?, ?, ?, 'extension', ?, ?)`,
-        [generateId(), match.id, JSON.stringify({ raw: extApp.statusRaw.slice(0, 300), platform: payload.platform }), detectedStatus || null, now],
-      );
-
-      // Update portal_url if missing
-      if (!match.portal_url && extApp.portalUrl) {
-        await dbRun('UPDATE applications SET portal_url = ? WHERE id = ?', [extApp.portalUrl, match.id]);
-      }
-
-      // Allow status update (including correcting an incorrect rejection when verified as active by req ID)
-      const canUpdate = detectedStatus && detectedStatus !== match.status && (
-        canTransitionStatus(match.status, detectedStatus) ||
-        (match.requisition_id && extApp.requisitionId === match.requisition_id && /(?:submitted|under consideration)/i.test(extApp.statusRaw))
-      );
-
-      if (canUpdate) {
-        const prevStatus = match.status;
-        const newStatus = detectedStatus!;
-        const eventType = newStatus === 'under_review' ? 'status_change' : newStatus;
-        await dbRun(
-          `UPDATE applications SET status = ?, last_activity_at = ?, updated_at = ?,
-           portal_verification_mode = 'extension' WHERE id = ?`,
-          [newStatus, now, now, match.id],
-        );
-
-        // Record response timing
-        const response = responseOf({ eventType, statusHint: newStatus });
-        if (response) {
-          await dbRun(
-            `UPDATE applications SET first_response_at = COALESCE(first_response_at, ?),
-             last_response_type = ?, last_response_at = ?, last_response_source = 'portal' WHERE id = ?`,
-            [now, response, now, match.id],
-          );
-        }
-
-        // Timeline event
-        await dbRun(
-          `INSERT INTO timeline_events (id, application_id, event_type, source, title, description, metadata, occurred_at)
-           VALUES (?, ?, ?, 'extension', ?, ?, ?, ?)`,
-          [generateId(), match.id, eventType,
-           `Portal: ${newStatus.replace(/_/g, ' ')}`,
-           `Extension sync from ${payload.platform}: "${extApp.statusRaw.slice(0, 160)}"`,
-           JSON.stringify({ status_from: prevStatus, status_to: newStatus, platform: payload.platform }),
-           now],
-        );
-
-        // Notify user
-        await notifyStatusChange(userId, match.id, match.company_name, match.job_title, prevStatus, newStatus);
-        result.updated++;
-        result.details.push({ jobTitle: extApp.jobTitle, action: 'updated', previousStatus: prevStatus, newStatus });
-      } else {
-        result.details.push({ jobTitle: extApp.jobTitle, action: 'matched' });
-      }
-    } else {
-      // Auto-import untracked application from portal
-      const company = payload.companyHint || formatTenantName(host) || 'Company';
-      const appliedIso = parseDateToIsoDate(extApp.appliedDate)
-        ? new Date(extApp.appliedDate!).toISOString()
-        : now;
-      await importExtensionApplication(userId, {
-        ...extApp,
-        companyName: company,
-        appliedDate: appliedIso,
-      });
-      result.newlyImported++;
-      result.details.push({ jobTitle: extApp.jobTitle, action: 'imported', newStatus: detectedStatus });
-    }
-  }
-
-  // Log sync event
-  await dbRun(
-    `INSERT INTO sync_log (id, user_id, sync_type, status, emails_fetched, apps_created, apps_updated, started_at, completed_at)
-     VALUES (?, ?, 'extension_sync', 'completed', 0, ?, ?, ?, ?)`,
-    [generateId(), userId, result.newlyImported, result.updated, now, now],
-  );
-
-  return result;
-}
-
-// ── Import untracked applications ───────────────────────────────
-export async function importExtensionApplication(userId: string, app: ExtensionApplication & { companyName: string }): Promise<{ id: string }> {
-  const now = new Date().toISOString();
-  const id = generateId();
-  const status = app.normalizedStatus || normalizePortalStatus(app.statusRaw) || 'applied';
-
-  await dbRun(
-    `INSERT INTO applications (id, user_id, company_name, job_title, requisition_id, portal_url, status,
-     portal_verification_mode, location, applied_at, last_activity_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'extension', ?, ?, ?, ?, ?)`,
-    [id, userId, app.companyName, app.jobTitle, app.requisitionId || null, app.portalUrl || null,
-     status, app.location || null, app.appliedDate || now, now, now, now],
-  );
-
-  await dbRun(
-    `INSERT INTO timeline_events (id, application_id, event_type, source, title, description, occurred_at)
-     VALUES (?, ?, 'acknowledged', 'extension', 'Imported from browser extension', ?, ?)`,
-    [generateId(), id, `Imported from portal with status: ${status}`, now],
-  );
-
-  await dispatch(userId, {
-    type: 'sync',
-    applicationId: id,
-    title: `New application imported — ${app.companyName}`,
-    body: `${app.jobTitle} was imported from the browser extension.`,
-  });
-
-  return { id };
+export function parseDateToIsoTimestamp(rawDate?: string): string | null {
+  const isoDate = parseDateToIsoDate(rawDate);
+  return isoDate ? new Date(`${isoDate}T12:00:00.000Z`).toISOString() : null;
 }
 
 // ── Extension API token management ──────────────────────────────

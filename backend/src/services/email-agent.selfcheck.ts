@@ -171,4 +171,56 @@ const a_jobalert = agent.analyze({
 assert.strictEqual(a_jobalert.isJobRelated, false);
 console.log('✓ No-reply emails (Amazon, Tata, Ford) extracted accurately & no-reply job alerts filtered');
 
+// 11. Explicit applied date extraction inside update/rejection emails
+const a_body_date = agent.analyze({
+  subject: 'Thank you for your interest in Acme Corp',
+  sender: 'no-reply@acme.com',
+  receivedAt: '2026-11-30T10:00:00Z',
+  bodyText: 'You applied on November 18, 2026 for the Software Engineer role. Unfortunately we are unable to move forward with your application.',
+});
+assert.strictEqual(a_body_date.targetStatus, 'rejected');
+assert.ok(a_body_date.appliedDateMentioned?.startsWith('2026-11-18'), 'should extract November 18, 2026 applied date from body');
+console.log('✓ Explicit applied date extracted from update/rejection body');
+
+// 12. Siemens, Qualcomm, Enverus role & screening extraction (greeting-safe + en-dash)
+const a_siemens_apply = agent.analyze({
+  subject: 'Thank you for applying to Siemens Gamesa Renewable Energy, Venkatvishaal',
+  sender: 'Siemens Energy Talent Acquisition <talent-acquisition.hr@siemens-energy.com>',
+  receivedAt: '2026-09-16T19:37:53.000Z',
+  bodyText: 'Hi Venkatvishaal,\nWe’ve received your application for our Intern - Software Development and Testing (303119) position.',
+});
+assert.strictEqual(a_siemens_apply.companyName, 'Siemens Energy');
+assert.strictEqual(a_siemens_apply.jobTitle, 'Intern - Software Development and Testing');
+assert.strictEqual(a_siemens_apply.requisitionId, '303119');
+assert.strictEqual(a_siemens_apply.targetStatus, 'applied');
+
+const a_siemens_follow = agent.analyze({
+  subject: 'Follow your application status, Venkatvishaal',
+  sender: '"Siemens P&O Talent Acquisition" <talentacquisition.people_organization@siemens.com>',
+  receivedAt: '2026-11-28T12:18:10.000Z',
+  bodyText: "Hi Venkatvishaal,\nThank you for your interest in our Software Engineer Intern (530239) position.\nWe're currently reviewing resumes with our hiring manager.",
+});
+assert.strictEqual(a_siemens_follow.jobTitle, 'Software Engineer Intern');
+assert.strictEqual(a_siemens_follow.requisitionId, '530239');
+assert.strictEqual(a_siemens_follow.targetStatus, 'screening');
+
+const a_qualcomm = agent.analyze({
+  subject: 'Successfully submitted application for Venkatvishaal T S',
+  sender: 'qualcomm@myworkday.com',
+  receivedAt: '2026-08-19T05:07:42.000Z',
+  bodyText: 'Hi Venkatvishaal T S, Thank you for choosing Qualcomm. We have received your application for the position 1 year Internship_SW_CDC - 3086710 .',
+});
+assert.strictEqual(a_qualcomm.companyName, 'Qualcomm');
+assert.strictEqual(a_qualcomm.jobTitle, '1 year Internship_SW_CDC');
+assert.strictEqual(a_qualcomm.requisitionId, '3086710');
+
+const a_enverus = agent.analyze({
+  subject: 'Your application for Technical Product Intern – GenAI - 26383 at  Enverus',
+  sender: 'enverus@myworkday.com',
+  receivedAt: '2026-11-30T14:54:32.000Z',
+  bodyText: 'We are reviewing your application.',
+});
+assert.strictEqual(a_enverus.jobTitle, 'Technical Product Intern – GenAI');
+console.log('✓ Siemens, Qualcomm, Enverus greeting/role/en-dash extraction passed');
+
 console.log('\n[EmailAgent SelfCheck] ALL TESTS (INCLUDING ACCENTURE & NO-REPLY REAL-WORLD SCENARIOS) PASSED PERFECTLY!');

@@ -291,13 +291,13 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
                 }}
               >
                 <div>
-                  <div className="text-caption" style={{ color: 'var(--text-muted)' }}>Last Automated Sync</div>
+                  <div className="text-caption" style={{ color: 'var(--text-muted)' }}>Last Gmail Sync</div>
                   <div className="font-mono text-small" style={{ color: 'var(--text-primary)' }}>
                     {syncStatus.lastSync ? new Date(syncStatus.lastSync).toLocaleString() : 'Never'}
                   </div>
                 </div>
                 <div className="font-mono text-caption" style={{ color: 'var(--text-muted)' }}>
-                  Every {syncStatus.syncEveryMinutes || 15} min
+                  {syncStatus.syncEveryMinutes > 0 ? `Every ${syncStatus.syncEveryMinutes} min` : 'Syncs when app is used'}
                 </div>
               </div>
             )}
@@ -315,8 +315,8 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div>
-                <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 14 }}>Automated Gmail Ingestion</div>
-                <div className="text-caption" style={{ color: 'var(--text-secondary)' }}>Automatically check for application and status emails across all platforms every 15 minutes</div>
+                <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 14 }}>Sync Gmail on App Use</div>
+                <div className="text-caption" style={{ color: 'var(--text-secondary)' }}>Automatically fetch new application and status emails whenever you open or use the app</div>
               </div>
               <Toggle
                 id="toggle-gmail-sync"
@@ -425,7 +425,6 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
                 { label: 'Applied', color: '#64748b' },
                 { label: 'Screening', color: '#0ea5e9' },
                 { label: 'Interview', color: '#8b5cf6' },
-                { label: 'Had an interview', color: '#a855f7' },
                 { label: 'Assessment', color: '#f59e0b' },
                 { label: 'Offer', color: '#10b981' },
                 { label: 'Rejected', color: '#ef4444' },
@@ -454,9 +453,16 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
                 <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--color-primary)', marginBottom: 6 }}>
                   ✓ Analysis Complete: {agentResult.totalAnalyzed} emails evaluated
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 16, marginBottom: 8 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 8 }}>
                   <span><strong>{agentResult.appsMoved}</strong> applications moved</span>
+                  {(agentResult.appsCreated ?? 0) > 0 && <span><strong>{agentResult.appsCreated}</strong> newly tracked</span>}
+                  {(agentResult.datesCorrected ?? 0) > 0 && <span><strong>{agentResult.datesCorrected}</strong> applied dates fixed</span>}
                   <span><strong>{agentResult.titlesUpgraded}</strong> roles upgraded</span>
+                  {agentResult.geminiEnabled && (
+                    <span>
+                      <strong>{agentResult.geminiAnalyzed ?? 0}</strong> via Gemini ({agentResult.geminiModel || 'gemini'}), <strong>{agentResult.geminiCached ?? 0}</strong> cached
+                    </span>
+                  )}
                 </div>
                 {agentResult.actions && agentResult.actions.length > 0 && (
                   <div style={{ maxHeight: 180, overflowY: 'auto', fontSize: 12, borderTop: '1px solid var(--border-subtle)', paddingTop: 6 }}>

@@ -1,5 +1,6 @@
 // Amazon Jobs adapter — robustly extracts all active and archived applications from amazon.jobs
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const AMAZON_PATTERNS = [
   /amazon\.jobs/i,
@@ -111,10 +112,8 @@ export function extractAmazonApplications(doc: Document): ExtractedApplication[]
 
     const cardText = card.innerText || card.textContent || '';
 
-    // Applied date (e.g. "Applied: Nov 21, 2026" or "Applied: Jul 8, 2026")
-    let appliedDate: string | undefined;
-    const dateMatch = cardText.match(/Applied\s*:\s*([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/i);
-    if (dateMatch) appliedDate = dateMatch[1];
+    // Extract Applied, Updated, Moved Forward, Interview, Rejected dates from the card
+    const dates = extractDatesFromContainer(cardText, card);
 
     // Status
     const statusRaw = extractStatusFromCard(cardText, card);
@@ -167,7 +166,7 @@ export function extractAmazonApplications(doc: Document): ExtractedApplication[]
         jobTitle: jobTitle.replace(/\s+/g, ' ').trim(),
         statusRaw,
         requisitionId: reqId,
-        appliedDate,
+        ...dates,
         location,
       });
     }
@@ -175,7 +174,7 @@ export function extractAmazonApplications(doc: Document): ExtractedApplication[]
 
   // ── Strategy 2: Text block parser fallback (if DOM containers were completely virtualized) ──
   if (apps.length === 0) {
-    const fullText = doc.body.innerText || doc.body.textContent || '';
+    const fullText = doc.body?.innerText || doc.body?.textContent || '';
     const lines = fullText.split('\n').map(l => l.trim()).filter(Boolean);
 
     for (let i = 0; i < lines.length; i++) {
@@ -185,12 +184,10 @@ export function extractAmazonApplications(doc: Document): ExtractedApplication[]
         const reqId = idMatch[1];
         if (seenIds.has(reqId)) continue;
 
-        const dateMatch = line.match(/Applied\s*:\s*([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/i);
-        const appliedDate = dateMatch ? dateMatch[1] : undefined;
-
         // Context window around this line
         const windowLines = lines.slice(Math.max(0, i - 6), i + 6);
         const windowText = windowLines.join('\n');
+        const dates = extractDatesFromContainer(windowText);
         const statusRaw = extractStatusFromCard(windowText);
 
         let jobTitle = '';
@@ -207,7 +204,7 @@ export function extractAmazonApplications(doc: Document): ExtractedApplication[]
             jobTitle: jobTitle.replace(/\s+/g, ' ').trim(),
             statusRaw,
             requisitionId: reqId,
-            appliedDate,
+            ...dates,
           });
         }
       }

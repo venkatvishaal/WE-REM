@@ -10,37 +10,49 @@ function assertEqual(actual: any, expected: any, message: string) {
 console.log('[PortalSync SelfCheck] Testing status normalization...');
 
 // ── Silent Rejection & Inactive Tests ─────────────────────────────
+// Rules decide only certain wording. undefined = needs the agent's judgement (context), never guessed.
 const testCases: Array<[string, string | undefined]> = [
-  // Big tech silent rejections
+  // Explicit decisions about the candidate
   ['No longer under consideration', 'rejected'],
   ['No longer being considered', 'rejected'],
   ['Archived - Not under consideration', 'rejected'],
-  ['Archived', 'rejected'],
-  ['Inactive', 'rejected'],
   ['Not selected', 'rejected'],
-  ['Application closed', 'rejected'],
   ['We regret to inform you', 'rejected'],
   ['Declined by employer', 'rejected'],
   ['Unsuccessful candidate', 'rejected'],
   ['Not moving forward', 'rejected'],
 
-  // Position filled / Requisition closed
-  ['Position has been filled', 'position_filled'],
-  ['Requisition closed', 'position_filled'],
-  ['Job closed', 'position_filled'],
-  ['Posting closed', 'position_filled'],
+  // The role closed: inactive, not a rejection (PRD 4.1)
+  ['Position has been filled', 'inactive'],
+  ['Requisition closed', 'inactive'],
+  ['Job closed', 'inactive'],
+  ['Posting closed', 'inactive'],
+  ['Archived', 'inactive'],
 
-  // Progression
-  ['Interview scheduled', 'interview'],
-  ['Phone screen', 'interview'],
-  ['Online assessment', 'assessment'],
-  ['Coding challenge', 'assessment'],
+  // Plain statuses
   ['Under review', 'under_review'],
   ['In review', 'under_review'],
-  ['Screening', 'screening'],
-  ['Offer extended', 'offer'],
+  ['Screening', 'under_review'],
   ['Application received', 'applied'],
   ['Submitted', 'applied'],
+  ['On hold', 'on_hold'],
+  ['Withdrawn', 'withdrawn'],
+
+  // Needs context: the agent decides (button? promotion? real stage?)
+  ['Inactive', undefined],
+  ['Application closed', undefined],
+  ['Interview scheduled', undefined],
+  ['Online assessment', undefined],
+  ['Offer extended', undefined],
+  ['In Process (Recruiter)', undefined],
+
+  // Never a status: promotions and action buttons
+  ['Claim offer', 'not_a_status'],
+  ['Claim your offer', 'not_a_status'],
+  ['Exclusive offer: 40% off', 'not_a_status'],
+  ['View offer', 'not_a_status'],
+  ['Schedule interview', 'not_a_status'],
+  ['Complete your application', 'not_a_status'],
 ];
 
 let passed = 0;
@@ -51,3 +63,13 @@ for (const [raw, expected] of testCases) {
 }
 
 console.log(`[PortalSync SelfCheck] All ${passed} status normalization tests passed!`);
+
+// The extension keeps a mirror of these rules for its popup; both must give the same answer.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const path = require('path');
+const ext = require(path.resolve(__dirname, '../../../extension/src/shared/status-rules.ts'));
+for (const [raw] of testCases) {
+  const fromExt = ext.normalizeStatus(raw)?.status;
+  assertEqual(fromExt, normalizePortalStatus(raw), `Extension mirror agrees on "${raw}"`);
+}
+console.log(`[PortalSync SelfCheck] Extension rules agree with the backend on all ${testCases.length} cases`);

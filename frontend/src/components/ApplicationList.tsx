@@ -4,30 +4,10 @@ import { format, formatDistanceToNow, parseISO } from 'date-fns';
 import { api, type Application } from '../api/client';
 import { RESPONSE_META, getResponseMeta } from '../responses';
 import ApplicationDetail from './ApplicationDetail';
+import { STATUSES, statusDot, statusLabel } from '../status';
 import AddApplicationModal from './AddApplicationModal';
 
-const STATUS_OPTIONS = [
-  { value: 'all', label: 'All Statuses' },
-  { value: 'applied', label: 'Applied' },
-  { value: 'screening', label: 'Screening' },
-  { value: 'interview', label: 'Interview' },
-  { value: 'interviewed', label: 'Had an interview' },
-  { value: 'assessment', label: 'Assessment' },
-  { value: 'offer', label: 'Offer' },
-  { value: 'rejected', label: 'Rejected' },
-  { value: 'position_filled', label: 'Position filled' },
-];
-
-const STATUS_DOT_CLASSES: Record<string, string> = {
-  applied: 'applied',
-  screening: 'screening',
-  interview: 'interview',
-  interviewed: 'interview',
-  assessment: 'screening',
-  offer: 'offer',
-  rejected: 'rejected',
-  position_filled: 'rejected',
-};
+const STATUS_OPTIONS = [{ value: 'all', label: 'All Statuses' }, ...STATUSES.filter((x) => x.value !== 'unknown').map((x) => ({ value: x.value, label: x.label }))];
 
 const days = (n?: number | null) => `${n ?? 0} day${n === 1 ? '' : 's'}`;
 
@@ -71,7 +51,12 @@ export default function ApplicationList() {
     try {
       const res = await api.agent.run({ scope: 'all' });
       await fetchApps();
-      alert(`AI Context Agent Complete!\n\nAnalyzed: ${res.totalAnalyzed} emails\nMoved: ${res.appsMoved} applications\nRoles Upgraded: ${res.titlesUpgraded}`);
+      const geminiLine = res.geminiEnabled
+        ? `\nGemini LLM (${res.geminiModel || 'gemini'}): ${res.geminiAnalyzed ?? 0} newly classified, ${res.geminiCached ?? 0} cached`
+        : '';
+      const createdLine = (res.appsCreated ?? 0) > 0 ? `\nTracked from Email: ${res.appsCreated}` : '';
+      const datesLine = (res.datesCorrected ?? 0) > 0 ? `\nApplied Dates Fixed: ${res.datesCorrected}` : '';
+      alert(`AI Context Agent Complete!\n\nAnalyzed: ${res.totalAnalyzed} emails\nMoved: ${res.appsMoved} applications${createdLine}${datesLine}\nRoles Upgraded: ${res.titlesUpgraded}${geminiLine}`);
     } catch (err: any) {
       alert(err.message || 'Failed to run context agent');
     } finally {
@@ -270,7 +255,7 @@ export default function ApplicationList() {
                     </td>
                     <td>
                       <span className="status-badge">
-                        <span className={`status-dot ${STATUS_DOT_CLASSES[app.status] || 'applied'}`} />
+                        <span className={`status-dot ${statusDot(app.status)}`} />
                         <span style={{ textTransform: 'capitalize' }}>{(app.status || 'applied').replace(/_/g, ' ')}</span>
                       </span>
                     </td>
@@ -285,7 +270,7 @@ export default function ApplicationList() {
                             </span>
                             <div className="text-caption font-mono" style={{ color: 'var(--text-muted)', marginTop: 2 }}>
                               {app.last_response_at
-                                ? `${app.last_response_source === 'portal' ? 'seen ' : ''}${safeFormatDate(app.last_response_at)} · after ${days(app.days_to_last_response)}`
+                                ? `${app.last_response_source === 'portal' || app.last_response_source === 'extension' ? 'seen ' : ''}${safeFormatDate(app.last_response_at)} · after ${days(app.days_to_last_response)}`
                                 : `waiting ${days(app.days_since_applied)}`}
                             </div>
                           </>

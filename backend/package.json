@@ -8,10 +8,12 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "ts-node --transpile-only src/services/parser.selfcheck.ts && ts-node --transpile-only src/services/tenancy.selfcheck.ts && ts-node --transpile-only src/services/portal-sync.selfcheck.ts"
+    "test": "ts-node --transpile-only src/services/parser.selfcheck.ts && ts-node --transpile-only src/services/tenancy.selfcheck.ts && ts-node --transpile-only src/services/portal-sync.selfcheck.ts && ts-node --transpile-only src/services/email-agent.selfcheck.ts && ts-node --transpile-only src/services/evidence.selfcheck.ts",
+    "eval:agent": "ts-node --transpile-only src/agent/eval.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.0",
+    "@google/genai": "^3.6.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.18.3",

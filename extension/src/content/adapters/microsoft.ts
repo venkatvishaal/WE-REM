@@ -1,5 +1,6 @@
 // Microsoft Careers adapter — extracts from jobs.careers.microsoft.com
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const MICROSOFT_PATTERNS = [
   /jobs\.careers\.microsoft\.com/i,
@@ -25,11 +26,14 @@ export function extractMicrosoftApplications(doc: Document): ExtractedApplicatio
       const dateEl = card.querySelector('[data-testid="date-applied"], .date, time');
 
       if (titleEl) {
+        const cardText = (card as HTMLElement).innerText || card.textContent || '';
+        const dates = extractDatesFromContainer(cardText, card);
         apps.push({
           jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
           statusRaw: statusEl?.textContent?.trim() || 'Unknown',
           requisitionId: idEl?.textContent?.trim(),
-          appliedDate: dateEl?.textContent?.trim() || dateEl?.getAttribute('datetime') || undefined,
+          ...dates,
+          appliedDate: dates.appliedDate || dateEl?.textContent?.trim() || dateEl?.getAttribute('datetime') || undefined,
         });
       }
     });
@@ -37,7 +41,7 @@ export function extractMicrosoftApplications(doc: Document): ExtractedApplicatio
 
   // Fallback: text-based
   if (apps.length === 0) {
-    const text = doc.body.innerText;
+    const text = doc.body?.innerText || doc.body?.textContent || '';
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
     let title = '';
     for (const line of lines) {

@@ -77,6 +77,7 @@ export const SUBJECT_PATTERNS: Array<{ pattern: RegExp; eventType: string; statu
   { pattern: /successfully submitted application/i,                       eventType: 'acknowledged',    statusHint: 'applied' },
   { pattern: /confirming your .{0,20}application/i,                       eventType: 'acknowledged',    statusHint: 'applied' },
   { pattern: /keep track of your application/i,                            eventType: 'acknowledged',    statusHint: 'applied' },
+  { pattern: /your recent job application/i,                               eventType: 'acknowledged',    statusHint: 'applied' },
 
   // Under review / Screening
   { pattern: /application.{0,20}under.{0,10}review/i,                     eventType: 'status_change',   statusHint: 'under_review' },
@@ -315,7 +316,7 @@ export const COMPANY_EXTRACTION_PATTERNS: RegExp[] = [
 // ── Job Title Extraction Patterns ─────────────────────────────
 export const JOB_TITLE_PATTERNS: RegExp[] = [
   // Patterns from subjects with high precision
-  /application for (?:the\s+)?([A-Za-z0-9\s\-_/&]+?)\s+(?:position|role|opening)/i,
+  /application for (?:the\s+|our\s+)?(?!the\b|our\b)([A-Za-z0-9\s\-–—_/&]+?)\s+(?:position|role|opening)/i,
   /thanks for taking the (?:AI TA Screen\s*-\s*)?([A-Za-z0-9 ,]+?)(?:\s+-\s+|\s*$)/i,
   /shortlisted for the\s+([A-Za-z0-9 ,\-]+?)\s+role/i,
   /^your\s+([A-Za-z0-9 ,\-]+?)\s+application is moving forward/i,
@@ -333,17 +334,21 @@ export const JOB_TITLE_PATTERNS: RegExp[] = [
   /for the\s+([A-Za-z0-9\s\-_/&]+?)\s+(?:position|role|opening)/i,
 
   // Body patterns
+  /\b(?:for|in)\s+(?:our|the)\s+([^\n(]{3,90}?)\s*\(\d{4,10}\)\s+position\b/i,
+  /\b(?:for|in)\s+(?:the\s+)?position\s+([^\n.]{3,90}?)\s*[-–—]\s*\d{4,10}\b/i,
   /thank\s+you\s+for\s+your\s+interest\s+in\s+([^\n(]{3,90}?)\s*\(ID\s*:\s*\d+\)/i,
-  /(?:role|job title|position):\s*([A-Za-z0-9\s,\-\/\.]{2,60})/i,
-  /(?:position|role|opening)\s+of\s+([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+posted|\s+at|\s+with|\s*\(req|\.|\n)/i,
-  /(?:interest in|applying for|application for)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,#]+?)\s+(?:role|position|opening|opportunity)\s+(?:with|at|posted)/i,
-  /(?:position|role|job|opportunity)\s+(?:of|for|as)\s*(?:a\s+|an\s+)?([A-Z][A-Za-z0-9\s,\-\/\.]{2,60}?)(?:\s+at|\s+\(|\.|\n|,)/i,
+  /(?:role|job title|position):\s*([A-Za-z0-9\s,\-\–—\/\.]{2,60})/i,
+  /(?:position|role|opening)\s+of\s+([A-Za-z0-9\s\-–—_/&,\(\)]+?)(?:\s+posted|\s+at|\s+with|\s*\(req|\.|\n)/i,
+  /(?:interest in|applying for|application for)\s+(?:the\s+)?([A-Za-z0-9\s\-–—_/&,#]+?)\s+(?:role|position|opening|opportunity)\s+(?:with|at|posted)/i,
+  /(?:position|role|job|opportunity)\s+(?:of|for|as)\s*(?:a\s+|an\s+)?([A-Z][A-Za-z0-9\s,\-\–—\/\.]{2,60}?)(?:\s+at|\s+\(|\.|\n|,)/i,
 ];
 
 // ── Requisition ID Extraction Patterns ─────────────────────────
 export const REQUISITION_ID_PATTERNS: RegExp[] = [
   /\b(?:req(?:uisition)?|job|position|reference)\s*(?:#|id|number|no\.?)\s*:?\s*([A-Z0-9\-_]*\d[A-Z0-9\-_]*)/i,
   /\(ID\s*:\s*([A-Z0-9\-_]*\d[A-Z0-9\-_]*)\)/i,
+  /\b(?:for|in)\s+(?:our|the)\s+[^\n(]{3,90}?\((\d{4,10})\)\s+position\b/i,
+  /\b(?:for|in)\s+(?:the\s+)?position\s+[^\n.]{3,90}?[-–—]\s*(\d{4,10})\b/i,
   /\b(R-?\d{5,})\b/i,
   /\b(JR-?\d{4,})\b/i,
   /\b([A-Z]{2,5}-\d{4,})\b/,
@@ -354,50 +359,7 @@ export const REQUISITION_ID_PATTERNS: RegExp[] = [
 export const WORKDAY_REST_BASE = (tenant: string): string =>
   `https://${tenant}/wday/cxs/${tenant.split('.')[0]}/jobs`;
 
-// ── Status FSM: allowed transitions ──────────────────────────
-export const STATUS_TRANSITIONS: Record<string, string[]> = {
-  applied:         ['acknowledged', 'under_review', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  acknowledged:    ['under_review', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  under_review:    ['screening', 'interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  screening:       ['interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  interview:       ['interview', 'interviewed', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  interviewed:     ['interview', 'assessment', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  assessment:      ['interview', 'interviewed', 'offer', 'position_filled', 'rejected', 'withdrawn'],
-  offer:           ['withdrawn'],
-  position_filled: [],
-  rejected:        [],
-  withdrawn:       [],
-};
-
-// ── Status display labels ─────────────────────────────────────
-export const STATUS_LABELS: Record<string, string> = {
-  applied:         'Applied',
-  acknowledged:    'Acknowledged',
-  under_review:    'Under Review',
-  screening:       'Screening',
-  interview:       'Interview',
-  interviewed:     'Had an interview',
-  assessment:      'Assessment',
-  offer:           'Offer',
-  position_filled: 'Position Filled',
-  rejected:        'Rejected',
-  withdrawn:       'Withdrawn',
-};
-
-// ── Status CSS color classes ──────────────────────────────────
-export const STATUS_COLORS: Record<string, string> = {
-  applied:         'status-applied',
-  acknowledged:    'status-acknowledged',
-  under_review:    'status-review',
-  screening:       'status-review',
-  interview:       'status-interview',
-  interviewed:     'status-interview',
-  assessment:      'status-assessment',
-  offer:           'status-offer',
-  position_filled: 'status-filled',
-  rejected:        'status-rejected',
-  withdrawn:       'status-withdrawn',
-};
+// Statuses and transitions live in src/domain/status.ts
 
 // ── Platform identification & extraction helpers ──────────────
 export interface ExtractedPortal {
@@ -430,6 +392,34 @@ export function extractPortalInfo(text: string): ExtractedPortal | undefined {
         tenant: item.extractTenant(match),
         platform: item.platform,
       };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts an explicit "applied on <date>" / "application submitted on <date>" from an email body
+ * when present, returning an ISO UTC string only if valid and on/before maxIsoDate.
+ */
+export function extractExplicitAppliedDate(text: string, maxIsoDate?: string): string | undefined {
+  if (!text) return undefined;
+  const dateToken = '([A-Za-z]+\\s+\\d{1,2},\\s*\\d{4}|\\d{1,2}\\s+[A-Za-z]+\\s+\\d{4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\/\\d{1,2}\\/\\d{4})';
+  const patterns = [
+    new RegExp(`(?:applied|application\\s+(?:was\\s+)?submitted|submitted\\s+your\\s+application)\\s+(?:to\\s+[^\\n]{1,40}\\s+)?on\\s+${dateToken}`, 'i'),
+    new RegExp(`(?:date\\s+applied|application\\s+date|applied\\s+date)\\s*[:\\-]\\s*${dateToken}`, 'i'),
+  ];
+  const maxMs = maxIsoDate ? Date.parse(maxIsoDate) : Date.now();
+  const minMs = maxMs - 730 * 24 * 3600 * 1000;
+
+  for (const p of patterns) {
+    const m = text.match(p);
+    if (!m?.[1]) continue;
+    const raw = m[1].trim();
+    const normalized = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T12:00:00Z` : `${raw} 12:00:00 UTC`;
+    let parsedMs = Date.parse(normalized);
+    if (Number.isNaN(parsedMs)) parsedMs = Date.parse(raw);
+    if (!Number.isNaN(parsedMs) && parsedMs >= minMs && parsedMs <= maxMs + 24 * 3600 * 1000) {
+      return new Date(Math.min(parsedMs, maxMs)).toISOString();
     }
   }
   return undefined;
@@ -559,7 +549,3 @@ export function isJobApplicationRelated(subject: string, bodyText: string, sende
   return false;
 }
 
-export function canTransitionStatus(from: string, to: string): boolean {
-  const allowed = STATUS_TRANSITIONS[from] ?? [];
-  return allowed.includes(to);
-}

@@ -4,6 +4,7 @@ import { format, parseISO } from 'date-fns';
 import { api, type Application, type TimelineEvent } from '../api/client';
 import Timeline from './Timeline';
 import { RESPONSE_META, getResponseMeta } from '../responses';
+import { EDITABLE_STATUSES, statusDot, statusLabel, appliedDateNote } from '../status';
 
 interface Props {
   application: Application;
@@ -12,9 +13,7 @@ interface Props {
   onDelete: (id: string) => void;
 }
 
-const STATUS_OPTIONS = [
-  'applied', 'screening', 'interview', 'interviewed', 'assessment', 'offer', 'rejected', 'position_filled', 'withdrawn',
-];
+const STATUS_OPTIONS = EDITABLE_STATUSES.map((s) => s.value);
 
 function DetailRow({ label, value, mono = false }: { label: string; value?: string | null; mono?: boolean }) {
   if (!value) return null;
@@ -115,8 +114,8 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', marginBottom: 4 }}>
               <span className="status-badge">
-                <span className={`status-dot ${application.status}`} />
-                <span style={{ textTransform: 'capitalize' }}>{application.status.replace('_', ' ')}</span>
+                <span className={`status-dot ${statusDot(application.status)}`} />
+                <span>{statusLabel(application.status)}</span>
               </span>
             </div>
             <h2 className="h2">{application.company_name}</h2>
@@ -154,7 +153,24 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
               borderRadius: 'var(--radius-card)',
             }}
           >
-            <DetailRow label="Applied Date" value={formatDate(application.applied_at)} />
+            <DetailRow
+              label="Applied Date"
+              value={application.applied_at_precision === 'unknown'
+                ? `Unknown (before ${formatDate(application.applied_at)})`
+                : `${formatDate(application.applied_at)}${appliedDateNote(application.applied_at_source, application.applied_at_precision) ? ` · ${appliedDateNote(application.applied_at_source, application.applied_at_precision)}` : ''}`}
+            />
+            <DetailRow label="Moved Forward Date" value={application.moved_forward_at ? formatDate(application.moved_forward_at) : null} />
+            <DetailRow label="Interview Date" value={application.interview_at ? formatDate(application.interview_at) : null} />
+            <DetailRow
+              label={
+                application.status === 'inactive'
+                  ? 'Role Closed Date'
+                  : application.status === 'withdrawn'
+                  ? 'Withdrawn Date'
+                  : 'Rejected Date'
+              }
+              value={application.rejected_at ? formatDate(application.rejected_at) : null}
+            />
             <DetailRow label="Last Activity" value={formatDate(application.last_activity_at)} />
             <DetailRow label="Requisition ID" value={application.requisition_id} mono />
             <DetailRow label="Portal Tenant" value={application.portal_tenant} mono />
@@ -173,7 +189,7 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
                 <select className="select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
                   {STATUS_OPTIONS.map((s) => (
                     <option key={s} value={s}>
-                      {s.replace('_', ' ')}
+                      {statusLabel(s)}
                     </option>
                   ))}
                 </select>

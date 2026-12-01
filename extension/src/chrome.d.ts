@@ -52,4 +52,8 @@ declare namespace chrome {
     function setBadgeBackgroundColor(details: { color: string; tabId?: number }): Promise<void>;
     function setTitle(details: { title: string; tabId?: number }): Promise<void>;
   }
+
+  namespace scripting {
+    function executeScript(injection: { target: { tabId: number }; files?: string[] }): Promise<any[]>;
+  }
 }

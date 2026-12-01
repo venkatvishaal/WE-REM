@@ -10,14 +10,15 @@ import {
   candidatePortalUrl,
   formatTenantName,
   knownTenant,
-  canTransitionStatus,
   REJECTION_BODY_PATTERN,
   INTERVIEW_BODY_PATTERN,
   POSITION_FILLED_BODY_PATTERN,
+  extractExplicitAppliedDate,
   outcomeText,
 } from '../utils/workday-patterns';
 import { dbRun, dbGet, dbAll } from '../db/database';
-import { generateId } from '../utils/crypto';
+import { applyEvidence, EvidenceResult, GENERIC_TITLE } from './evidence.service';
+import { EventType } from '../domain/status';
 
 export interface ParsedApplication {
   companyName: string;
@@ -31,6 +32,13 @@ export interface ParsedApplication {
   appliedAt: string;
   rawEmailId: string;
   subject?: string;
+  /** Canonical evidence event for this email (see emailEvent). */
+  event: EventType;
+  /** True for updates that only add a timeline note (no status, never create). */
+  recordOnly?: boolean;
+  receivedAt: string;
+  /** Applied date stated in the email itself ("you applied on …"). */
+  explicitAppliedAt?: string;
 }
 
 // ── Text extraction helpers ────────────────────────────────────
@@ -64,7 +72,8 @@ function isNonApplicationEmail(subject: string, sender: string, bodyText = ''): 
     /submit your projects by|new jobs in|practice could lead to/i.test(subject) ||
     /we have new opportunities you may be interested in|new job opportunities at|career postings alert|\b\d+\+\s*new job\(s\)|immediate requirement for/i.test(subject) ||
     /confirm your (?:email address|.*career profile email address)|two-step verification|security alert|security notice|pricing update/i.test(subject) ||
-    /verify your candidate account|create your candidate home|continue to apply for the job/i.test(subject) ||
+    /verify your candidate account|continue to apply for the job/i.test(subject) ||
+    (/create your candidate home/i.test(subject) && !/complete your application for the position of/i.test(bodyText)) ||
     /\bapply now\b/i.test(subject) ||
     /we saved a draft of your job application/i.test(bodyText)
   ) {
@@ -226,9 +235,10 @@ const INVALID_TITLE_PHRASES = [
   'received your',
   'candidate home',
   'online assessment',
+  'job title',
 ];
 
-function cleanJobTitle(title: string, companyName?: string): string {
+function cleanJobTitle(title: string, companyName?: string, candidateName?: string): string {
   let cleaned = title
     .replace(/^["'\s]+|["'\s]+$/g, '')
     .replace(/^(?:the|a|an)\s+/i, '')
@@ -236,7 +246,8 @@ function cleanJobTitle(title: string, companyName?: string): string {
     .replace(/\s*\(Closed\)/i, '')
     .replace(/\s*\(req(?:uisition)?\s*#?.*?\)/i, '')
     .replace(/\s*\([A-Z0-9\-_]{4,}\)/i, '')
-    .replace(/\s+(?:at|with|-|–)\s+[A-Z].*$/i, '')
+    .replace(/\s+(?:at|with)\s+[A-Z].*$/i, '')
+    .replace(/\s*(?:\.\s+|\s+(?:We will not|After careful|Unfortunately|Our Talent|Our recruiting|Thank you for)).*$/i, '')
     .replace(/[,;:\.\-–]\s*$/, '')
     .trim();
 
@@ -244,7 +255,7 @@ function cleanJobTitle(title: string, companyName?: string): string {
   cleaned = cleaned.replace(/^(?:R-?\d{5,}|JR-?\d{4,}|REQ-?\d{4,})\s*[-–:]?\s*/i, '').trim();
 
   // Strip trailing requisition codes like "Intern - R00244571" -> "Intern" or "Software Engineer - #71849" -> "Software Engineer"
-  cleaned = cleaned.replace(/\s*[-–]\s*(?:R-?|JR-?|REQ-?)?#?\d+.*$/i, '').trim();
+  cleaned = cleaned.replace(/\s*[-–]\s*(?:R-?|JR-?|REQ-?)?#?\d+\s*$/i, '').trim();
 
   // Real titles start with a capital or digit; "this", "following", "fer" are sentence fragments
   if (/^[a-z]/.test(cleaned)) return GENERIC_TITLE;
@@ -256,11 +267,20 @@ function cleanJobTitle(title: string, companyName?: string): string {
     }
   }
 
+  // Reject candidate greeting names (e.g. "Venkatvishaal T S" or "Siemens Gamesa Renewable Energy, Venkatvishaal")
+  if (candidateName) {
+    const firstWord = candidateName.trim().split(/\s+/)[0]?.toLowerCase();
+    if (firstWord && firstWord.length >= 3 && (lower === candidateName.toLowerCase() || lower.endsWith(`, ${firstWord}`) || lower.includes(firstWord))) {
+      return 'Position Applied';
+    }
+  }
+
+  const companyFirstWord = companyName?.trim().toLowerCase().split(/\s+/)[0];
   if (
     cleaned.length < 2 ||
     cleaned.length > 85 ||
     /^(?:the|a|an|position|role|job|opportunity|candidate|application|openings|update)$/i.test(cleaned) ||
-    (companyName && lower === companyName.toLowerCase())
+    (companyName && (lower === companyName.toLowerCase() || (companyFirstWord && companyFirstWord.length >= 4 && lower.startsWith(companyFirstWord))))
   ) {
     return 'Position Applied';
   }
@@ -332,35 +352,83 @@ export function extractEmailMetadata(subject: string, sender: string, bodyText: 
     companyName = 'Unknown Company';
   }
 
-  const rawJobTitle =
-    extractFirstMatch(subject, [
-      /your application\s*\|\s*([A-Za-z0-9\s\-_/&,]+?)(?:\s+[A-Z0-9]{5,}|\s+at|\s*$)/i,
-      /update on your application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+at|\s*\(|\.|\s*$)/i,
-      /application for (?:our\s+|the\s+)?([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+(?:role|position|opening)|\s*[-–]\s*thank you|\s*\(|\.|\s*$)/i,
-      /application (?:received|submitted)\s+for\s+(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
-      /recent job application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*#?\d+|\s*$)/i,
-      /job application to [^:]+:\s*([A-Za-z0-9\s\-_/&,]+)/i,
-      /job application to [^-–]+[-–]\s*([A-Za-z0-9\s\-_/&,]+)/i,
-      /job application update:\s*(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
-      /thanks for applying to (?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*[A-Z0-9\-_]+)?\s+at\s+/i,
-      /application status update for\s+([A-Za-z0-9\s\-_/&,]+?)(?:[-–]|\(|$)/i,
-      /thank you for applying to\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+(?:at|with|-|–)\s+[A-Z]|\s*\(|\s*$)/i,
-      /interview (?:for|regarding)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s+position|\s+role|\s+at|\s*$)/i,
-    ]) ||
-    extractFirstMatch(subject, JOB_TITLE_PATTERNS) ||
-    extractFirstMatch(bodyText, JOB_TITLE_PATTERNS) ||
-    'Position Applied';
+  const greetingName =
+    bodyText.match(/^(?:\s|\d+\s+)*(?:hi|hello|dear)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z.]*){0,3})\s*[,!]/im)?.[1]?.trim();
+
+  const subjectCandidate = extractFirstMatch(subject, [
+    /your application\s*\|\s*([A-Za-z0-9\s\-–—_/&,]+?)(?:\s+[A-Z0-9]{5,}|\s+at|\s*$)/i,
+    /update on your application for\s+([A-Za-z0-9\s\-–—_/&,]+?)(?:\s+at|\s*\(|\.|\s*$)/i,
+    /application for (?:our\s+|the\s+)?([A-Za-z0-9\s\-–—_/&,\(\)]+?)(?:\s+(?:role|position|opening)|\s*[-–]\s*thank you|\s*\(|\.|\s*$)/i,
+    /application (?:received|submitted)\s+for\s+(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-–—_/&,]+?)(?:\s*\(|\s*$)/i,
+    /recent job application for\s+([A-Za-z0-9\s\-–—_/&,]+?)(?:\s*[-–]\s*#?\d+|\s*$)/i,
+    /job application to [^:]+:\s*([A-Za-z0-9\s\-–—_/&,]+)/i,
+    /job application to [^-–]+[-–]\s*([A-Za-z0-9\s\-–—_/&,]+)/i,
+    /job application update:\s*(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-–—_/&,]+?)(?:\s*\(|\s*$)/i,
+    /thanks for applying to (?:the\s+)?([A-Za-z0-9\s\-–—_/&,]+?)(?:\s*[-–]\s*[A-Z0-9\-_]+)?\s+at\s+/i,
+    /application status update for\s+([A-Za-z0-9\s\-–—_/&,]+?)(?:[-–]|\(|$)/i,
+    /thank you for applying to\s+([A-Za-z0-9\s\-–—_/&,]+?)(?:\s+(?:at|with|-|–)\s+[A-Z]|\s*\(|\s*$)/i,
+    /interview (?:for|regarding)\s+(?:the\s+)?([A-Za-z0-9\s\-–—_/&,]+?)(?:\s+position|\s+role|\s+at|\s*$)/i,
+  ]);
+
+  const titleCandidates: Array<string | undefined> = [subjectCandidate];
+  for (const p of JOB_TITLE_PATTERNS) {
+    const m = subject.match(p);
+    if (m?.[1]) titleCandidates.push(m[1].trim());
+  }
+  for (const p of JOB_TITLE_PATTERNS) {
+    const m = bodyText.match(p);
+    if (m?.[1]) titleCandidates.push(m[1].trim());
+  }
+
+  let resolvedJobTitle = 'Position Applied';
+  for (const cand of titleCandidates) {
+    if (!cand) continue;
+    const cleaned = cleanJobTitle(cand, companyName, greetingName);
+    if (cleaned !== 'Position Applied') {
+      resolvedJobTitle = cleaned;
+      break;
+    }
+  }
 
   return {
     companyName,
-    jobTitle: cleanJobTitle(rawJobTitle, companyName),
+    jobTitle: resolvedJobTitle,
     requisitionId,
   };
 }
 
+/** Drops quoted reply history ("On … wrote:", "> …", forwarded headers) so old text isn't read as a new event. */
+export function stripQuotedReply(text: string): string {
+  const cut = text.search(/^(?:On .{4,200}wrote:\s*$|-{2,}\s*Original Message\s*-{2,}|From: .+\n(?:Sent|Date): .+)/im);
+  const head = cut > 40 ? text.slice(0, cut) : text;
+  return head.split('\n').filter((line) => !/^\s*>/.test(line)).join('\n');
+}
+
+// Offers: only an explicit sentence is certain; any other "offer" wording needs the agent's judgement
+const EXPLICIT_OFFER = /\b(?:we are|we're|i am|i'm|we're very)\s+(?:pleased|delighted|happy|thrilled|excited)\s+to\s+(?:extend\s+(?:to\s+you\s+)?(?:you\s+)?(?:an?\s+|the\s+)?(?:formal\s+|written\s+)?offer|offer\s+you\s+(?:the|a|an)\s+(?:position|role|internship|job|opportunity))/i;
+const INTERVIEW_DONE = /interview (?:is )?complete|thanks? (?:you )?for (?:taking|completing|attending)\b.{0,80}\binterview|finish(?:ed|ing) (?:the|your) (?:ai )?interview/i;
+
+/** Maps the rule classification to a canonical evidence event. */
+export function emailEvent(eventType: string, statusHint: string | undefined, text: string): { event: EventType; recordOnly?: boolean } {
+  switch (eventType) {
+    case 'acknowledged': return { event: 'APPLICATION_ACKNOWLEDGED' };
+    case 'rejected': return { event: 'REJECTION_RECEIVED' };
+    case 'position_filled': return { event: 'ROLE_CLOSED' };
+    case 'assessment': return { event: 'ASSESSMENT_INVITED' };
+    case 'interview':
+      if (statusHint === 'screening') return { event: 'STAGE_ADVANCED' };
+      return { event: INTERVIEW_DONE.test(text) ? 'INTERVIEW_COMPLETED' : 'INTERVIEW_INVITED' };
+    case 'offer': return { event: EXPLICIT_OFFER.test(text) ? 'OFFER_RECEIVED' : 'STATUS_UNCLEAR' };
+    case 'status_change':
+      if (statusHint === 'under_review') return { event: 'APPLICATION_UNDER_REVIEW' };
+      return { event: 'STATUS_UNCLEAR', recordOnly: true };
+    default: return { event: 'STATUS_UNCLEAR', recordOnly: true }; // document requests and other notes
+  }
+}
+
 // ── Main parse function ────────────────────────────────────────
 export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
-  const bodyText = msg.bodyText || stripHtml(msg.bodyHtml || '');
+  const bodyText = stripQuotedReply(msg.bodyText || stripHtml(msg.bodyHtml || ''));
 
   if (GOOGLE_FORMS_SENDER.test(msg.sender)) {
     const form = googleFormApplication(msg.subject, bodyText);
@@ -369,7 +437,9 @@ export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
       ...form,
       status: 'applied',
       eventType: 'acknowledged',
+      event: 'APPLICATION_SUBMITTED', // the receipt is a copy of the submitted form
       appliedAt: msg.receivedAt,
+      receivedAt: msg.receivedAt,
       rawEmailId: msg.id,
       subject: msg.subject,
     };
@@ -401,6 +471,9 @@ export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
     }
   }
 
+  const explicitAppliedAt = extractExplicitAppliedDate(`${msg.subject}\n${bodyText}`, msg.receivedAt);
+  const { event, recordOnly } = emailEvent(eventType, statusHint, `${msg.subject}\n${outcomeText(bodyText)}`);
+
   return {
     companyName,
     jobTitle,
@@ -412,191 +485,60 @@ ${msg.bodyHtml || ''}`) || portalInfo?.url,
     status: statusHint || 'applied',
     statusHint,
     eventType,
-    appliedAt: msg.receivedAt,
+    event,
+    recordOnly,
+    appliedAt: explicitAppliedAt || msg.receivedAt,
+    receivedAt: msg.receivedAt,
+    explicitAppliedAt: explicitAppliedAt || undefined,
     rawEmailId: msg.id,
     subject: msg.subject,
   };
 }
 
-// ── Upsert application + timeline event ───────────────────────
+// ── Email → evidence ───────────────────────────────────────────
 export interface UpsertResult {
-  applicationId: string;
+  applicationId?: string;
   isNew: boolean;
   statusChanged: boolean;
   previousStatus?: string;
+  newStatus?: string;
+  result: EvidenceResult['result'];
 }
 
-const GENERIC_TITLE = 'Position Applied';
-const FINAL_STATUSES = ['rejected', 'position_filled', 'withdrawn'];
+export { GENERIC_TITLE };
 
-export type ResponseType = 'accepted' | 'moved_forward' | 'interview' | 'rejected';
-const RESPONSE_OF_EVENT: Record<string, ResponseType> = {
-  offer: 'accepted',
-  interview: 'interview',
-  assessment: 'moved_forward',
-  rejected: 'rejected',
-  position_filled: 'rejected',
-};
-
-export function responseOf(p: Pick<ParsedApplication, 'eventType' | 'statusHint'>): ResponseType | undefined {
-  if (RESPONSE_OF_EVENT[p.eventType]) return RESPONSE_OF_EVENT[p.eventType];
-  if (p.eventType === 'status_change' && (p.statusHint === 'under_review' || p.statusHint === 'screening')) return 'moved_forward';
-  return undefined;
-}
-const ACK_MERGE_WINDOW_MS = 7 * 24 * 3600 * 1000;
-const REAPPLY_AFTER_MS = 30 * 24 * 3600 * 1000;
-
-// Exact (case-insensitive) company match. A new acknowledgement is a new application
-// unless it is a duplicate confirmation of one from the last 7 days; any other email
-// (rejection, interview, ...) updates the company's most recently active open application.
-async function findMatchingApplication(userId: string, parsed: ParsedApplication): Promise<Record<string, any> | undefined> {
-  const apps = await dbAll<Record<string, any>>(
-    `SELECT * FROM applications WHERE user_id = ? AND lower(company_name) = lower(?) ORDER BY last_activity_at DESC`,
-    [userId, parsed.companyName],
-  );
-  if (apps.length === 0) return undefined;
-
-  if (parsed.requisitionId) {
-    const byReq = apps.find((a) => a.requisition_id === parsed.requisitionId);
-    if (byReq) return byReq;
-  }
-
-  const hasTitle = parsed.jobTitle !== GENERIC_TITLE;
-  if (hasTitle) {
-    const isAck = parsed.eventType === 'acknowledged';
-    const t = Date.parse(parsed.appliedAt);
-    // A fresh acknowledgement for the same title >30 days later, or after a rejection, is a re-application
-    const byTitle = apps.find(
-      (a) =>
-        String(a.job_title).toLowerCase() === parsed.jobTitle.toLowerCase() &&
-        (!isAck || (!FINAL_STATUSES.includes(a.status) && Math.abs(Date.parse(a.applied_at) - t) <= REAPPLY_AFTER_MS)),
-    );
-    if (byTitle) return byTitle;
-  }
-
-  if (parsed.eventType === 'acknowledged') {
-    const t = Date.parse(parsed.appliedAt);
-    return apps.find(
-      (a) =>
-        Math.abs(Date.parse(a.applied_at) - t) <= ACK_MERGE_WINDOW_MS &&
-        (!hasTitle || a.job_title === GENERIC_TITLE) &&
-        !(parsed.requisitionId && a.requisition_id && a.requisition_id !== parsed.requisitionId),
-    );
-  }
-
-  return apps.find((a) => !FINAL_STATUSES.includes(a.status)) || apps[0];
-}
-
-// Application IDs below always come from findMatchingApplication (already scoped to userId) or are new.
+/** Sends one parsed email to the evidence pipeline (the only writer of status and dates). */
 export async function upsertApplication(
   userId: string,
   parsed: ParsedApplication,
   emailMessageId: string,
+  threadId?: string,
 ): Promise<UpsertResult> {
-  const now = new Date().toISOString();
-
-  const existing = await findMatchingApplication(userId, parsed);
-
-  let applicationId: string;
-  let isNew = false;
-  let statusChanged = false;
-  let previousStatus: string | undefined;
-
-  if (!existing) {
-    applicationId = generateId();
-    isNew = true;
-
-    await dbRun(
-      `INSERT INTO applications
-        (id, user_id, company_name, job_title, requisition_id, portal_url, portal_tenant,
-         status, applied_at, last_activity_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        applicationId,
-        userId,
-        parsed.companyName,
-        parsed.jobTitle,
-        parsed.requisitionId || null,
-        parsed.portalUrl || null,
-        parsed.portalTenant || null,
-        parsed.status,
-        parsed.appliedAt,
-        parsed.appliedAt,
-        now,
-        now,
-      ],
-    );
-  } else {
-    applicationId = existing.id;
-    previousStatus = existing.status;
-
-    // If existing had generic title and we now have a specific title, upgrade it
-    if (existing.job_title === GENERIC_TITLE && parsed.jobTitle !== GENERIC_TITLE) {
-      await dbRun(`UPDATE applications SET job_title = ? WHERE id = ?`, [parsed.jobTitle, applicationId]);
-    }
-
-    if (parsed.statusHint && parsed.status !== existing.status && canTransitionStatus(existing.status, parsed.status)) {
-      statusChanged = true;
-      await dbRun(
-        `UPDATE applications SET status = ?, last_activity_at = GREATEST(last_activity_at, ?), updated_at = ? WHERE id = ?`,
-        [parsed.status, parsed.appliedAt, now, applicationId],
-      );
-    } else {
-      await dbRun(
-        `UPDATE applications SET last_activity_at = GREATEST(last_activity_at, ?), updated_at = ? WHERE id = ?`,
-        [parsed.appliedAt, now, applicationId],
-      );
-    }
-
-    const isCandidateHome = (u?: string) => !!u && /\/userHome$|\/my-applications\//.test(u);
-    if (parsed.portalUrl && (!existing.portal_url || (isCandidateHome(parsed.portalUrl) && !isCandidateHome(existing.portal_url)))) {
-      await dbRun(`UPDATE applications SET portal_url = ?, portal_tenant = ? WHERE id = ?`, [parsed.portalUrl, parsed.portalTenant || null, applicationId]);
-    }
-
-    if (parsed.requisitionId && !existing.requisition_id) {
-      await dbRun(`UPDATE applications SET requisition_id = ? WHERE id = ?`, [parsed.requisitionId, applicationId]);
-    }
-  }
-
-  // Company reply (acknowledgements are automated, so they don't count)
-  const response = responseOf(parsed);
-  if (response) {
-    await dbRun(
-      `UPDATE applications SET
-         first_response_at = CASE WHEN first_response_at IS NULL OR ? < first_response_at THEN ? ELSE first_response_at END,
-         last_response_type = CASE WHEN last_response_at IS NULL OR ? >= last_response_at THEN ? ELSE last_response_type END,
-         last_response_at = CASE WHEN last_response_at IS NULL OR ? >= last_response_at THEN ? ELSE last_response_at END
-       WHERE id = ?`,
-      [parsed.appliedAt, parsed.appliedAt, parsed.appliedAt, response, parsed.appliedAt, parsed.appliedAt, applicationId],
-    );
-  }
-
-  // Add timeline event (once per email, so reprocessing never duplicates it)
-  const metadata = JSON.stringify({ raw_email_id: emailMessageId, status_to: parsed.status });
-  const alreadyLogged = await dbGet(
-    `SELECT id FROM timeline_events WHERE application_id IN (SELECT id FROM applications WHERE user_id = ?)
-       AND source = 'email' AND metadata LIKE ? LIMIT 1`,
-    [userId, `%"raw_email_id":"${emailMessageId}"%`],
-  );
-  if (alreadyLogged) return { applicationId, isNew, statusChanged, previousStatus };
-
-  await dbRun(
-    `INSERT INTO timeline_events
-      (id, application_id, event_type, source, title, description, metadata, occurred_at, created_at)
-     VALUES (?, ?, ?, 'email', ?, ?, ?, ?, ?)`,
-    [
-      generateId(),
-      applicationId,
-      parsed.eventType,
-      `${parsed.eventType.replace(/_/g, ' ').toUpperCase()}: ${parsed.jobTitle} at ${parsed.companyName}`,
-      parsed.subject || `Email received regarding application for ${parsed.jobTitle}`,
-      metadata,
-      parsed.appliedAt,
-      now,
-    ],
-  );
-
-  return { applicationId, isNew, statusChanged, previousStatus };
+  const r = await applyEvidence(userId, {
+    source: 'email',
+    sourceId: emailMessageId,
+    event: parsed.event,
+    recordOnly: parsed.recordOnly,
+    company: parsed.companyName,
+    jobTitle: parsed.jobTitle,
+    requisitionId: parsed.requisitionId,
+    portalUrl: parsed.portalUrl,
+    portalTenant: parsed.portalTenant,
+    threadId: threadId || undefined,
+    occurredAt: parsed.receivedAt || parsed.appliedAt,
+    appliedAt: parsed.explicitAppliedAt,
+    subject: parsed.subject,
+    rawStatus: parsed.statusHint,
+    evidence: parsed.subject,
+  });
+  return {
+    applicationId: r.applicationId,
+    isNew: r.result === 'created',
+    statusChanged: r.statusChanged && r.result !== 'created',
+    previousStatus: r.previousStatus,
+    newStatus: r.newStatus,
+    result: r.result,
+  };
 }
 
 // ── Reparse one user's stored emails ───────────────────────────
@@ -612,7 +554,7 @@ export async function reparseStoredEmails(userId: string, onlyUnparsed = false):
   for (const email of emails) {
     const rawMsg: RawGmailMessage = {
       id: email.gmail_message_id,
-      threadId: '',
+      threadId: email.thread_id || '',
       subject: email.subject,
       sender: email.sender,
       receivedAt: email.received_at,
@@ -624,11 +566,11 @@ export async function reparseStoredEmails(userId: string, onlyUnparsed = false):
     const parsed = parseEmail(rawMsg);
     if (parsed) {
       parsedCount++;
-      const result = await upsertApplication(userId, parsed, email.id);
+      const result = await upsertApplication(userId, parsed, email.id, email.thread_id);
       if (result.isNew) appsCreated++;
-      else appsUpdated++;
+      else if (result.applicationId) appsUpdated++;
 
-      await dbRun('UPDATE email_messages SET parsed = 1, application_id = ? WHERE id = ? AND user_id = ?', [result.applicationId, email.id, userId]);
+      await dbRun('UPDATE email_messages SET parsed = 1, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, email.id, userId]);
     } else {
       // parsed = 1 means "processed"; non-application emails are not retried every sync
       await dbRun('UPDATE email_messages SET parsed = 1 WHERE id = ? AND user_id = ?', [email.id, userId]);
@@ -651,12 +593,15 @@ export async function reparseStoredEmails(userId: string, onlyUnparsed = false):
 // ── Rebuild one user's email-derived applications from stored emails ──
 // Keeps applications that have a manual timeline event (added or edited by hand).
 export async function rebuildFromEmails(userId: string) {
+  // Only email-derived data is rebuilt. Applications with any other evidence (you, the portal/extension,
+  // the AI agent) are kept and re-receive their email events; email-only applications are recreated.
   await dbRun(`DELETE FROM timeline_events WHERE source = 'email' AND application_id IN (SELECT id FROM applications WHERE user_id = ?)`, [userId]);
   await dbRun(
     `DELETE FROM applications WHERE user_id = ? AND id NOT IN
-       (SELECT application_id FROM timeline_events WHERE source = 'manual')`,
+       (SELECT application_id FROM timeline_events WHERE source <> 'email')`,
     [userId],
   );
+  await dbRun(`DELETE FROM review_items WHERE user_id = ? AND source = 'email' AND status = 'open'`, [userId]);
   await dbRun(`UPDATE applications SET first_response_at = NULL, last_response_type = NULL, last_response_at = NULL WHERE user_id = ?`, [userId]);
   await dbRun(`UPDATE email_messages SET parsed = 0, application_id = NULL WHERE user_id = ?`, [userId]);
   return reparseStoredEmails(userId);

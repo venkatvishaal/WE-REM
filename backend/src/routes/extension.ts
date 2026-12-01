@@ -36,13 +36,13 @@ router.post('/sync', extensionAuth, ah(async (req: Request, res: Response) => {
 
 // ── POST /api/extension/import — Import a single untracked application ──
 router.post('/import', extensionAuth, ah(async (req: Request, res: Response) => {
-  const { companyName, jobTitle, requisitionId, statusRaw, portalUrl, appliedDate, location } = req.body;
+  const { companyName, jobTitle, requisitionId, statusRaw, portalUrl, appliedDate, updatedDate, movedForwardDate, interviewDate, rejectedDate, location } = req.body;
   if (!companyName || !jobTitle || !statusRaw) {
     res.status(400).json({ error: 'Missing required fields: companyName, jobTitle, statusRaw' });
     return;
   }
   const result = await importExtensionApplication(uid(req), {
-    companyName, jobTitle, requisitionId, statusRaw, portalUrl, appliedDate, location,
+    companyName, jobTitle, requisitionId, statusRaw, portalUrl, appliedDate, updatedDate, movedForwardDate, interviewDate, rejectedDate, location,
   });
   res.json(result);
 }));

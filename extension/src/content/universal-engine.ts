@@ -1,6 +1,15 @@
-// Universal Heuristic Engine — detects candidate dashboards on unknown portals
+// Universal Heuristic Engine — detects candidate dashboards on any career portal
 import type { ExtractedApplication } from '../shared/types';
 import { normalizeStatus } from '../shared/status-rules';
+import {
+  FULL_DATE_REGEX,
+  FULL_DATE_SOURCE,
+  classifyDateHeader,
+  extractDatesFromContainer,
+  finalizePortalDates,
+  parseComparableDateMs,
+  type DateColumnKind,
+} from '../shared/date-extractor';
 
 // ── Page Detection ──────────────────────────────────────────────
 const DASHBOARD_INDICATORS = [
@@ -17,135 +26,351 @@ const DASHBOARD_INDICATORS = [
   /job applications/i,
   /application history/i,
   /applications overview/i,
+  /application date/i,
+  /withdraw application/i,
 ];
 
-export function isLikelyCandidateDashboard(doc: Document): boolean {
-  const text = (doc.title + ' ' + doc.body.innerText.slice(0, 3000)).toLowerCase();
-  const matchCount = DASHBOARD_INDICATORS.filter(p => p.test(text)).length;
-  if (matchCount === 0) return false;
+const URL_PORTAL_HINTS = /my[-_]?applications|applications|candidate|submissions|applied|my[-_]?jobs|dashboard|portal|status/i;
 
-  const hasTable = doc.querySelectorAll('table tbody tr').length >= 1;
+export function isLikelyCandidateDashboard(doc: Document): boolean {
+  const url = doc.location?.href || '';
+  const bodyText = doc.body?.innerText || doc.body?.textContent || '';
+  const text = (doc.title + ' ' + bodyText.slice(0, 4000)).toLowerCase();
+  const matchCount = DASHBOARD_INDICATORS.filter(p => p.test(text)).length;
+  const hasUrlHint = URL_PORTAL_HINTS.test(url);
+
+  if (matchCount === 0 && !hasUrlHint) return false;
+
+  const hasTable = doc.querySelectorAll('table tr, [role="table"] [role="row"]').length >= 1;
   const hasCards = doc.querySelectorAll(
-    '[class*="card"], [class*="application"], article, [class*="job"], [role="listitem"]',
+    '[class*="card"], [class*="application"], article, [class*="job"], [role="listitem"], [class*="submission"]',
   ).length >= 1;
-  const hasList = doc.querySelectorAll('ul li, ol li').length >= 2;
+  const hasList = doc.querySelectorAll('ul li, ol li').length >= 1;
 
   return hasTable || hasCards || hasList;
 }
 
-// ── Status-bearing text detection ───────────────────────────────
-const STATUS_KEYWORDS = /applied|submitted|rejected|inactive|archived|interview|offer|under review|closed|screening|assessment|withdrawn|not selected|in progress|pending|reviewing|declined/i;
+// ── Status & Action Detection ───────────────────────────────────
+const STATUS_KEYWORDS =
+  /\b(?:applied|submitted|rejected|inactive|archived|interview(?:ed|ing)?|offer(?:ed)?|under review|in review|closed|screening|assessment|withdrawn|not selected|in progress|in process|in consideration|under consideration|pending|reviewing|declined|shortlisted|recruiter|hired|active|on hold|completed)\b/i;
 
-const INVALID_JOB_TITLES = /^(?:Company|Role|Status|Response|Interview|Applied|Last Activity|Actions|Action|Date|Job Title|Location|Requisition|Req ID|Details|Options|Actions taken|Filter|Sort by)$/i;
+const ACTION_ONLY_TEXT =
+  /^(?:update documents?|withdraw(?: application)?|view(?: application| details| offer)?|role details|edit|delete|remove|apply|reapply|continue|resume|details|download|print|claim(?: your)? offer|accept(?: offer)?|decline(?: offer)?|(?:re)?schedule(?: (?:an |your )?interview)?|book(?: (?:a |your )?slot)?)(?:\s*[•|·]\s*(?:update documents?|withdraw(?: application)?|view(?: application| details)?|role details|edit|delete|remove|continue|details))*$/i;
+
+const INVALID_JOB_TITLES =
+  /^(?:Company|Role|Status|Response|Interview|Applied|Last Activity|Actions|Action|Date|Application date|Job Title|Position|Location|Requisition|Req ID|Details|Options|Actions taken|Filter|Sort by|My Applications|Application History|Results?|\d+\s+results?)$/i;
+
+const DATE_CELL_REGEX = FULL_DATE_REGEX;
+const INLINE_DATE_REGEX = new RegExp(FULL_DATE_SOURCE, 'i');
+
+function cleanCellText(el: Element): string {
+  return ((el as HTMLElement).innerText || el.textContent || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[•·\-\s]+/, '')
+    .trim();
+}
+
+function isActionCellText(text: string): boolean {
+  const normalized = text.replace(/[•·|]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+  if (ACTION_ONLY_TEXT.test(text)) return true;
+  if (/update documents?/i.test(normalized) && /withdraw/i.test(normalized)) return true;
+  if (/^(?:withdraw application|role details|view application|update profile)$/i.test(normalized)) return true;
+  return false;
+}
+
+function extractTitleFromCell(cell: Element, rawText: string): string {
+  const link = cell.querySelector('a, h1, h2, h3, h4, h5, strong, [class*="title"]');
+  const linkText = link ? cleanCellText(link) : '';
+  if (linkText && linkText.length >= 3 && !INVALID_JOB_TITLES.test(linkText) && !isActionCellText(linkText)) {
+    return linkText;
+  }
+  return rawText;
+}
+
+interface ColumnMap {
+  titleCol: number;
+  statusCol: number;
+  dateCols: Partial<Record<DateColumnKind, number>>;
+  locationCol: number;
+  reqIdCol: number;
+  actionsCol: number;
+}
+
+function detectHeaderMap(headerCells: Element[]): ColumnMap {
+  const map: ColumnMap = {
+    titleCol: -1,
+    statusCol: -1,
+    dateCols: {},
+    locationCol: -1,
+    reqIdCol: -1,
+    actionsCol: -1,
+  };
+
+  headerCells.forEach((cell, idx) => {
+    const h = cleanCellText(cell).toLowerCase();
+    if (!h) return;
+    if (map.actionsCol === -1 && /\b(?:action|actions|options)\b/.test(h)) {
+      map.actionsCol = idx;
+      return;
+    }
+    const dateKind = classifyDateHeader(h);
+    if (dateKind && map.dateCols[dateKind] === undefined) {
+      map.dateCols[dateKind] = idx;
+      return;
+    }
+    if (map.statusCol === -1 && /\b(?:status|state|stage|progress|decision)\b/.test(h)) map.statusCol = idx;
+    else if (map.locationCol === -1 && /\b(?:location|city|country|office|region|site)\b/.test(h)) map.locationCol = idx;
+    else if (map.reqIdCol === -1 && /\b(?:req|requisition|job id|id|ref|code)\b/.test(h)) map.reqIdCol = idx;
+    else if (map.titleCol === -1 && /\b(?:position|job|role|title|opening|posting|vacancy)\b/.test(h)) map.titleCol = idx;
+  });
+
+  return map;
+}
+
+function extractFromTableRows(
+  rows: Element[],
+  headerMap: ColumnMap,
+): ExtractedApplication[] {
+  const results: ExtractedApplication[] = [];
+  const hasMappedColumns = headerMap.titleCol !== -1 || headerMap.statusCol !== -1 || Object.keys(headerMap.dateCols).length > 0;
+  const dateColIndices = new Set(Object.values(headerMap.dateCols).filter((i): i is number => i !== undefined));
+
+  for (const row of rows) {
+    if (row.querySelector('th, [role="columnheader"]') || row.closest('thead')) continue;
+    const cells = Array.from(row.querySelectorAll(':scope > td, :scope > [role="cell"], :scope > [role="gridcell"]'));
+    const fallbackCells = cells.length >= 2 ? cells : Array.from(row.querySelectorAll('td, [role="cell"], [role="gridcell"]'));
+    if (fallbackCells.length < 2) continue;
+
+    let title = '';
+    let status = '';
+    let appliedDate = '';
+    let updatedDate = '';
+    let movedForwardDate = '';
+    let interviewDate = '';
+    let rejectedDate = '';
+    let location = '';
+    let reqId = '';
+
+    if (hasMappedColumns) {
+      if (headerMap.titleCol >= 0 && fallbackCells[headerMap.titleCol]) {
+        const candidate = extractTitleFromCell(fallbackCells[headerMap.titleCol], cleanCellText(fallbackCells[headerMap.titleCol]));
+        if (candidate && !INVALID_JOB_TITLES.test(candidate) && !isActionCellText(candidate)) {
+          title = candidate;
+        }
+      }
+      if (headerMap.statusCol >= 0 && fallbackCells[headerMap.statusCol]) {
+        const st = cleanCellText(fallbackCells[headerMap.statusCol]);
+        if (st && !isActionCellText(st)) status = st;
+      }
+      if (headerMap.dateCols.appliedDate !== undefined && fallbackCells[headerMap.dateCols.appliedDate]) {
+        appliedDate = cleanCellText(fallbackCells[headerMap.dateCols.appliedDate]);
+      }
+      if (headerMap.dateCols.updatedDate !== undefined && fallbackCells[headerMap.dateCols.updatedDate]) {
+        updatedDate = cleanCellText(fallbackCells[headerMap.dateCols.updatedDate]);
+      }
+      if (headerMap.dateCols.movedForwardDate !== undefined && fallbackCells[headerMap.dateCols.movedForwardDate]) {
+        movedForwardDate = cleanCellText(fallbackCells[headerMap.dateCols.movedForwardDate]);
+      }
+      if (headerMap.dateCols.interviewDate !== undefined && fallbackCells[headerMap.dateCols.interviewDate]) {
+        interviewDate = cleanCellText(fallbackCells[headerMap.dateCols.interviewDate]);
+      }
+      if (headerMap.dateCols.rejectedDate !== undefined && fallbackCells[headerMap.dateCols.rejectedDate]) {
+        rejectedDate = cleanCellText(fallbackCells[headerMap.dateCols.rejectedDate]);
+      }
+      if (headerMap.locationCol >= 0 && fallbackCells[headerMap.locationCol]) {
+        const loc = cleanCellText(fallbackCells[headerMap.locationCol]);
+        if (loc) location = loc;
+      }
+      if (headerMap.reqIdCol >= 0 && fallbackCells[headerMap.reqIdCol]) {
+        const rid = cleanCellText(fallbackCells[headerMap.reqIdCol]);
+        if (rid) reqId = rid;
+      }
+    }
+
+    // Heuristic pass for unmapped columns, multi-date cells, or headerless tables
+    const unlabeledDates: string[] = [];
+    fallbackCells.forEach((cell, idx) => {
+      if (idx === headerMap.actionsCol) return;
+      const rawCell = (cell as HTMLElement).innerText || cell.textContent || '';
+      const text = cleanCellText(cell);
+      if (!text || isActionCellText(text)) return;
+
+      // Check for explicitly labeled milestone dates inside a single cell (e.g. "Applied: ... \n Rejected: ...")
+      const cellDates = extractDatesFromContainer(rawCell, cell);
+      if (!appliedDate && cellDates.appliedDate) appliedDate = cellDates.appliedDate;
+      if (!updatedDate && cellDates.updatedDate) updatedDate = cellDates.updatedDate;
+      if (!movedForwardDate && cellDates.movedForwardDate) movedForwardDate = cellDates.movedForwardDate;
+      if (!interviewDate && cellDates.interviewDate) interviewDate = cellDates.interviewDate;
+      if (!rejectedDate && cellDates.rejectedDate) rejectedDate = cellDates.rejectedDate;
+
+      if (dateColIndices.has(idx)) return;
+
+      if (DATE_CELL_REGEX.test(text) || INLINE_DATE_REGEX.test(text)) {
+        const match = text.match(INLINE_DATE_REGEX);
+        if (match?.[0]) unlabeledDates.push(match[0].trim());
+        return;
+      }
+      if (!status && STATUS_KEYWORDS.test(text)) {
+        status = text;
+        return;
+      }
+      if (!reqId && /^[A-Z]{0,4}[-_]?\d{4,12}$/i.test(text)) {
+        reqId = text;
+        return;
+      }
+      if (!title && text.length >= 3 && text.length < 140 && !INVALID_JOB_TITLES.test(text)) {
+        title = extractTitleFromCell(cell, text);
+      }
+    });
+
+    if (unlabeledDates.length > 0) {
+      const knownSet = new Set([appliedDate, updatedDate, movedForwardDate, interviewDate, rejectedDate].filter(Boolean));
+      const sorted = Array.from(new Set(unlabeledDates)).sort(
+        (a, b) => (parseComparableDateMs(a) ?? 0) - (parseComparableDateMs(b) ?? 0),
+      );
+      if (!appliedDate && sorted[0]) {
+        appliedDate = sorted[0];
+        knownSet.add(sorted[0]);
+      }
+      if (!updatedDate && sorted.length > 1) {
+        const later = sorted.find(d => !knownSet.has(d) && d !== appliedDate);
+        if (later) updatedDate = later;
+      }
+    }
+
+    const hasAnyDate = Boolean(appliedDate || updatedDate || movedForwardDate || interviewDate || rejectedDate);
+    if (title && !INVALID_JOB_TITLES.test(title) && (status || hasAnyDate)) {
+      results.push({
+        jobTitle: title,
+        statusRaw: status || 'Submitted',
+        appliedDate: appliedDate || undefined,
+        updatedDate: updatedDate || undefined,
+        movedForwardDate: movedForwardDate || undefined,
+        interviewDate: interviewDate || undefined,
+        rejectedDate: rejectedDate || undefined,
+        location: location || undefined,
+        requisitionId: reqId || undefined,
+      });
+    }
+  }
+
+  return results;
+}
 
 // ── Universal Application Extraction ────────────────────────────
 export function extractUniversalApplications(doc: Document): ExtractedApplication[] {
   const apps: ExtractedApplication[] = [];
+  const seen = new Set<string>();
 
-  // Strategy 1: Table rows
-  const tables = doc.querySelectorAll('table');
-  tables.forEach(table => {
-    // Only query data rows, never thead or th rows
-    const rows = table.querySelectorAll('tbody tr');
-    if (rows.length < 1) return;
+  const pushUnique = (app: ExtractedApplication) => {
+    const key = `${app.jobTitle.toLowerCase()}::${app.requisitionId || ''}::${app.appliedDate || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    apps.push(app);
+  };
 
-    rows.forEach(row => {
-      // Skip if this row contains table header cells
-      if (row.querySelector('th') || row.closest('thead')) return;
+  // Strategy 1A: Native HTML <table> elements (with header mapping)
+  const tables = Array.from(doc.querySelectorAll('table'));
+  for (const table of tables) {
+    const headerRow = table.querySelector('thead tr') || table.querySelector('tr:has(th)');
+    const headerCells = headerRow ? Array.from(headerRow.querySelectorAll('th, td')) : [];
+    const headerMap = detectHeaderMap(headerCells);
+    const bodyRows = Array.from(table.querySelectorAll('tbody tr, tr'));
+    extractFromTableRows(bodyRows, headerMap).forEach(pushUnique);
+  }
 
-      const cells = row.querySelectorAll('td');
-      if (cells.length < 2) return;
+  // Strategy 1B: ARIA role="table" / role="grid" components
+  if (apps.length === 0) {
+    const ariaTables = Array.from(doc.querySelectorAll('[role="table"], [role="grid"]'));
+    for (const grid of ariaTables) {
+      const headerCells = Array.from(grid.querySelectorAll('[role="columnheader"]'));
+      const headerMap = detectHeaderMap(headerCells);
+      const rows = Array.from(grid.querySelectorAll('[role="row"]'));
+      extractFromTableRows(rows, headerMap).forEach(pushUnique);
+    }
+  }
 
-      let title = '';
-      let status = '';
-      let date = '';
-      let reqId = '';
-
-      cells.forEach(cell => {
-        const text = (cell.innerText || cell.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!title && text.length > 3 && text.length < 120 && /^[A-Z]/.test(text) && !STATUS_KEYWORDS.test(text) && !INVALID_JOB_TITLES.test(text)) {
-          title = text;
-        } else if (!status && STATUS_KEYWORDS.test(text)) {
-          status = text;
-        } else if (!date && /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}/i.test(text)) {
-          date = text;
-        } else if (!reqId && /^[A-Z0-9\-]{4,20}$/i.test(text)) {
-          reqId = text;
-        }
-      });
-
-      if (title && status && !INVALID_JOB_TITLES.test(title)) {
-        apps.push({
-          jobTitle: title,
-          statusRaw: status,
-          appliedDate: date || undefined,
-          requisitionId: reqId || undefined,
-        });
-      }
-    });
-  });
-
-  // Strategy 2: Repeated card-like elements
+  // Strategy 2: Repeated card-like elements (supports 1 or more applications)
   if (apps.length === 0) {
     const cardSelectors = [
-      '[class*="card"]', '[class*="application"]', 'article',
-      '[class*="job"]', '[role="listitem"]', '[class*="item"]',
-      '[class*="row"]', '[class*="listing"]',
+      '[class*="applicationCard"]', '[class*="application-card"]', '[class*="application"]',
+      'article', '[class*="job-card"]', '[role="listitem"]', '[class*="submission"]',
+      '[class*="card"]', '[class*="listing"]', '[class*="item"]', '[class*="row"]',
     ];
     for (const sel of cardSelectors) {
-      const cards = doc.querySelectorAll(sel);
-      if (cards.length >= 2 && cards.length <= 200) {
-        cards.forEach(card => {
-          const text = card.textContent || '';
-          if (text.length < 20 || text.length > 500) return;
-          if (!STATUS_KEYWORDS.test(text)) return;
+      const cards = Array.from(doc.querySelectorAll(sel));
+      if (cards.length >= 1 && cards.length <= 200) {
+        const candidates: ExtractedApplication[] = [];
+        for (const card of cards) {
+          const text = ((card as HTMLElement).innerText || card.textContent || '').trim();
+          if (text.length < 15 || text.length > 700) continue;
+          if (!STATUS_KEYWORDS.test(text)) continue;
 
           const headingEl = card.querySelector(
-            'h1, h2, h3, h4, h5, a[href*="job"], a[href*="position"], [class*="title"]',
+            'h1, h2, h3, h4, h5, a[href*="job"], a[href*="position"], a[href*="application"], [class*="title"], [class*="position"], [class*="role"]',
           );
-          const title = headingEl?.textContent?.trim();
-          if (!title || title.length < 3) return;
+          const title = headingEl?.textContent?.replace(/\s+/g, ' ').trim();
+          if (!title || title.length < 3 || INVALID_JOB_TITLES.test(title) || isActionCellText(title)) continue;
 
-          const statusMatch = text.match(
-            new RegExp(`([\\w\\s]*?(?:${STATUS_KEYWORDS.source})[\\w\\s]*?)`, 'i'),
-          );
-          const statusRaw = statusMatch?.[1]?.trim() || '';
-
-          if (statusRaw) {
-            apps.push({ jobTitle: title, statusRaw });
+          const statusEl = card.querySelector('[class*="status"], [class*="state"], [class*="stage"], [class*="badge"], [class*="pill"]');
+          let statusRaw = statusEl?.textContent?.replace(/\s+/g, ' ').trim() || '';
+          if (!statusRaw || isActionCellText(statusRaw)) {
+            const lines = text.split('\n').map(l => l.trim()).filter(l => l && !isActionCellText(l));
+            statusRaw = lines.find(l => l !== title && STATUS_KEYWORDS.test(l) && l.length <= 60) || '';
           }
-        });
-        if (apps.length > 0) break;
+
+          if (statusRaw && !isActionCellText(statusRaw)) {
+            const dates = extractDatesFromContainer(text, card);
+            const reqMatch = text.match(/(?:Job|Req(?:uisition)?|Ref(?:erence)?)\s*(?:ID|#|:)?\s*[:#]?\s*([A-Z0-9\-]{3,20})/i);
+            candidates.push({
+              jobTitle: title,
+              statusRaw,
+              ...dates,
+              requisitionId: reqMatch?.[1],
+            });
+          }
+        }
+        if (candidates.length > 0) {
+          candidates.forEach(pushUnique);
+          break;
+        }
       }
     }
   }
 
   // Strategy 3: Sequential text pattern matching
   if (apps.length === 0) {
-    const text = doc.body.innerText;
-    const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 2 && l.length < 200);
+    const text = doc.body?.innerText || '';
+    const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 2 && l.length < 200 && !isActionCellText(l));
     let currentTitle = '';
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (STATUS_KEYWORDS.test(line) && currentTitle) {
-        apps.push({ jobTitle: currentTitle, statusRaw: line });
+      if (STATUS_KEYWORDS.test(line) && currentTitle && line.length <= 60) {
+        const block = lines.slice(Math.max(0, i - 3), Math.min(lines.length, i + 4)).join('\n');
+        const dates = extractDatesFromContainer(block);
+        pushUnique({ jobTitle: currentTitle, statusRaw: line, ...dates });
         currentTitle = '';
       } else if (
-        /^[A-Z][a-zA-Z0-9\s,\-\/&()]+$/.test(line) &&
+        /^[A-Z]/.test(line) &&
         line.split(/\s+/).length >= 2 &&
-        line.length >= 8 &&
+        line.length >= 6 &&
         !STATUS_KEYWORDS.test(line) &&
-        !/^(Home|Menu|About|Contact|Help|Sign|Log|My|Account|Profile|Settings)/i.test(line)
+        !INVALID_JOB_TITLES.test(line) &&
+        !DATE_CELL_REGEX.test(line) &&
+        !/^(Home|Menu|About|Contact|Help|Sign|Log|My|Account|Profile|Settings|Search Jobs|Early careers|Hiring process|Technical Issues)/i.test(line)
       ) {
         currentTitle = line;
       }
     }
   }
 
-  // Normalize statuses
-  return apps.map(app => ({
-    ...app,
-    normalizedStatus: normalizeStatus(app.statusRaw)?.status,
-  }));
+  // Normalize statuses and map milestone dates
+  return apps.map(app =>
+    finalizePortalDates({
+      ...app,
+      normalizedStatus: normalizeStatus(app.statusRaw)?.status,
+    }),
+  );
 }

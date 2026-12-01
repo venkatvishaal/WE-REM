@@ -43,9 +43,9 @@ export function endSession(res: Response): void {
 
 /** Sets req.userId from Bearer token or session cookie, or answers 401. */
 export async function requireUser(req: Request, res: Response, next: NextFunction): Promise<void> {
-  // 1. Bearer token (Browser extension)
+  // 1. Bearer token (browser extension): only for the extension's own routes, never the whole API
   const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
+  if (authHeader?.startsWith('Bearer ') && req.originalUrl.startsWith('/api/extension/')) {
     const extToken = authHeader.slice(7).trim();
     const userId = await validateExtensionToken(extToken);
     if (userId) {

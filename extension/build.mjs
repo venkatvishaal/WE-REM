@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
@@ -24,7 +25,7 @@ const isWatch = process.argv.includes('--watch');
 
 const commonConfig = {
   bundle: true,
-  sourcemap: true,
+  sourcemap: false,
   target: ['chrome110'],
   format: 'iife',
   minify: !isWatch,
@@ -50,6 +51,10 @@ const entryPoints = [
 
 async function build() {
   for (const config of entryPoints) {
+    const mapFile = `${config.outfile}.map`;
+    if (fs.existsSync(mapFile)) {
+      fs.unlinkSync(mapFile);
+    }
     if (isWatch) {
       const ctx = await esbuild.context(config);
       await ctx.watch();

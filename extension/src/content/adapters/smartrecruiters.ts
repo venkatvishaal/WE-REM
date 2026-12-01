@@ -1,5 +1,6 @@
 // SmartRecruiters adapter — extracts from jobs.smartrecruiters.com/my-applications
 import type { ExtractedApplication } from '../../shared/types';
+import { extractDatesFromContainer } from '../../shared/date-extractor';
 
 export const SMARTRECRUITERS_PATTERNS = [
   /jobs\.smartrecruiters\.com/i,
@@ -23,10 +24,13 @@ export function extractSmartRecruitersApplications(doc: Document): ExtractedAppl
       const dateEl = card.querySelector('.date, time, [class*="date"]');
 
       if (titleEl) {
+        const cardText = (card as HTMLElement).innerText || card.textContent || '';
+        const dates = extractDatesFromContainer(cardText, card);
         apps.push({
           jobTitle: titleEl.textContent?.trim() || 'Unknown Position',
           statusRaw: statusEl?.textContent?.trim() || 'Submitted',
-          appliedDate: dateEl?.textContent?.trim(),
+          ...dates,
+          appliedDate: dates.appliedDate || dateEl?.textContent?.trim(),
         });
       }
     });
@@ -34,7 +38,7 @@ export function extractSmartRecruitersApplications(doc: Document): ExtractedAppl
 
   // Fallback
   if (apps.length === 0) {
-    const text = doc.body.innerText;
+    const text = doc.body?.innerText || doc.body?.textContent || '';
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
     let title = '';
     for (const line of lines) {

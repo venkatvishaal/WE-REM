@@ -29,12 +29,12 @@ export default function Dashboard() {
         setTrends(t);
         setActivity(a);
 
-        // Filter stale applications (applied > 7 days ago and still applied/screening)
+        // Filter stale applications (applied > 7 days ago and still applied/under review)
         const now = Date.now();
         const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
         const stale = (appsRes.data || []).filter((app: Application) => {
           const appliedTime = new Date(app.applied_at || app.created_at).getTime();
-          const isPending = app.status === 'applied' || app.status === 'screening';
+          const isPending = app.status === 'applied' || app.status === 'under_review';
           return isPending && now - appliedTime > sevenDaysMs;
         });
         setStaleApps(stale);

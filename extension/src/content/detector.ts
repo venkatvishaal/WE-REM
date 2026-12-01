@@ -1,6 +1,7 @@
 // Content script: detects career portals and extracts application data
 import type { PortalDetection, ExtractedApplication } from '../shared/types';
 import { normalizeStatus } from '../shared/status-rules';
+import { finalizePortalDates } from '../shared/date-extractor';
 import { isWorkdayPortal, extractWorkdayCompany, extractWorkdayApplications } from './adapters/workday';
 import { isAmazonPortal, extractAmazonApplications } from './adapters/amazon';
 import { isGooglePortal, extractGoogleApplications } from './adapters/google';
@@ -9,6 +10,26 @@ import { isSmartRecruitersPortal, extractSmartRecruitersApplications } from './a
 import { isLinkedInPortal, extractLinkedInApplications } from './adapters/linkedin';
 import { findATSConfig, extractATSApplications } from './adapters/generic-ats';
 import { isLikelyCandidateDashboard, extractUniversalApplications } from './universal-engine';
+
+function extractCompanyHint(doc: Document, hostname: string): string {
+  const titleParts = doc.title
+    .split(/\s*[|–—\-:]\s*/)
+    .map(p => p.trim())
+    .filter(p =>
+      p.length >= 2 &&
+      !/^(?:my applications|applications|application status|application history|candidate home|candidate portal|dashboard|careers|jobs|portal|home|sign in|login|welcome)$/i.test(p),
+    );
+  if (titleParts.length > 0) {
+    return titleParts[0];
+  }
+
+  const ogSite = doc.querySelector('meta[property="og:site_name"]')?.getAttribute('content')?.trim();
+  if (ogSite) return ogSite;
+
+  // Generic ATS domains shouldn't become company names if footer/title offers a company domain
+  const hostSlug = hostname.replace(/^www\./, '').split('.')[0];
+  return hostSlug.charAt(0).toUpperCase() + hostSlug.slice(1);
+}
 
 function detectPortal(): PortalDetection {
   const url = window.location.href;
@@ -33,6 +54,12 @@ function detectPortal(): PortalDetection {
   ) {
     return noResult;
   }
+
+  if (!doc.body) {
+    return noResult;
+  }
+
+  const companyHint = extractCompanyHint(doc, hostname);
 
   // ── Tier 1: Dedicated Adapters ────────────────────────────────
   if (isWorkdayPortal(url)) {
@@ -88,6 +115,7 @@ function detectPortal(): PortalDetection {
     if (apps.length > 0) {
       return {
         isPortal: true, platform: 'SmartRecruiters',
+        companyHint,
         sourceUrl: url, applications: enrichApps(apps),
         confidence: 'high', adapterUsed: 'dedicated',
       };
@@ -113,26 +141,28 @@ function detectPortal(): PortalDetection {
     if (apps.length > 0) {
       return {
         isPortal: true, platform: atsConfig.name,
+        companyHint,
         sourceUrl: url, applications: enrichApps(apps),
         confidence: 'high', adapterUsed: 'dedicated',
       };
     }
   }
 
-  // ── Tier 3: Universal Heuristic Engine ────────────────────────
+  // ── Tier 3: Universal Heuristic Engine (works on any portal / table fallback) ──
   if (isLikelyCandidateDashboard(doc)) {
     const apps = extractUniversalApplications(doc);
     if (apps.length > 0) {
-      const companyFromTitle = doc.title
-        .replace(/[\-|–—].*(?:careers|jobs|applications|dashboard|portal).*/i, '')
-        .replace(/(?:careers|jobs|applications|dashboard|portal).*$/i, '')
-        .trim();
+      const detectedPlatform =
+        isWorkdayPortal(url) ? 'Workday' :
+        atsConfig ? atsConfig.name :
+        /omterra\.com|avature/i.test(url) ? 'Career Portal' :
+        'Career Portal';
 
       return {
-        isPortal: true, platform: 'Unknown ATS',
-        companyHint: companyFromTitle || hostname.replace(/^www\./, '').split('.')[0],
+        isPortal: true, platform: detectedPlatform,
+        companyHint,
         sourceUrl: url, applications: enrichApps(apps),
-        confidence: apps.length >= 2 ? 'medium' : 'low',
+        confidence: apps.length >= 2 ? 'high' : 'medium',
         adapterUsed: 'universal',
       };
     }
@@ -141,12 +171,37 @@ function detectPortal(): PortalDetection {
   return noResult;
 }
 
+/** Text around the job title on the page, so the backend can tell a status from a button or a promotion. */
+function contextFor(title: string, pageText: string): string | undefined {
+  const i = pageText.toLowerCase().indexOf(title.toLowerCase());
+  if (i < 0) return undefined;
+  return pageText.slice(Math.max(0, i - 300), i + 1200).replace(/\s+/g, ' ').trim().slice(0, 1500);
+}
+
+/** Was this status text taken from a clickable element (button/link) rather than a status field? */
+function statusElementFor(statusRaw: string): ExtractedApplication['statusElement'] {
+  const wanted = statusRaw.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!wanted) return undefined;
+  for (const el of Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]'))) {
+    const text = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (text === wanted) return el.tagName === 'A' ? 'link' : 'button';
+  }
+  return 'status_field';
+}
+
 function enrichApps(apps: ExtractedApplication[]): ExtractedApplication[] {
-  return apps.map(app => ({
-    ...app,
-    normalizedStatus: app.normalizedStatus || normalizeStatus(app.statusRaw)?.status,
-    portalUrl: window.location.href,
-  }));
+  const pageText = document.body?.innerText || '';
+  return apps.map(app => {
+    const statusElement = app.statusElement || statusElementFor(app.statusRaw);
+    const isAction = statusElement === 'button' || statusElement === 'link';
+    return finalizePortalDates({
+      ...app,
+      statusElement,
+      context: app.context || contextFor(app.jobTitle, pageText),
+      normalizedStatus: app.normalizedStatus || normalizeStatus(app.statusRaw, { isAction })?.status,
+      portalUrl: window.location.href,
+    });
+  });
 }
 
 // ── Run detection and communicate with background ───────────────
@@ -155,8 +210,13 @@ let lastDetection: PortalDetection | null = null;
 function runDetection() {
   const url = window.location.href;
   if (/\.(js|css|png|jpg|gif|svg|ico|woff|ttf)$/i.test(url)) return;
+  if (!document.body) return;
 
-  lastDetection = detectPortal();
+  try {
+    lastDetection = detectPortal();
+  } catch {
+    return;
+  }
 
   if (lastDetection.isPortal && lastDetection.applications.length > 0) {
     try {
@@ -172,153 +232,201 @@ function runDetection() {
   }
 }
 
-// Listen for messages from popup / background
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.type === 'GET_DETECTION') {
-    if (!lastDetection) runDetection();
-    sendResponse(lastDetection);
-    return false;
-  }
-  if (msg.type === 'RE_DETECT') {
-    runDetection();
-    sendResponse(lastDetection);
-    return false;
-  }
-  if (msg.type === 'SYNC_RESULT') {
-    const btn = document.getElementById('jt-sync-btn');
-    if (btn) {
-      if (msg.data?.error) {
-        btn.textContent = 'Connect / Retry';
-        btn.style.background = '#ef4444';
-        btn.title = msg.data.error;
-      } else {
-        btn.textContent = `\u2713 ${msg.data?.updated ?? 0} updated`;
-        btn.style.background = '#10b981';
-      }
-    }
-    sendResponse({ ok: true });
-    return false;
-  }
-});
+function makeEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  styles: Partial<CSSStyleDeclaration>,
+  text?: string,
+  id?: string,
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  Object.assign(el.style, styles);
+  if (text !== undefined) el.textContent = text;
+  if (id) el.id = id;
+  return el;
+}
 
-// ── In-page overlay ─────────────────────────────────────────────
+// ── In-page overlay (DOM APIs only — safe under strict TrustedHTML CSP) ──
 function injectOverlay(detection: PortalDetection) {
-  if (document.getElementById('jt-portal-overlay')) return;
+  if (!document.body || document.getElementById('jt-portal-overlay')) return;
 
   const updatedCount = detection.applications.filter(a => {
     const norm = normalizeStatus(a.statusRaw);
-    return norm && ['rejected', 'position_filled', 'interview', 'offer', 'assessment'].includes(norm.status);
+    return !norm || ['rejected', 'inactive', 'withdrawn', 'on_hold'].includes(norm.status);
   }).length;
 
-  const container = document.createElement('div');
-  container.id = 'jt-portal-overlay';
-  container.innerHTML = `
-    <div style="
-      position: fixed; bottom: 20px; right: 20px; z-index: 999999;
-      background: linear-gradient(135deg, #1e293b 0%, #334155 100%);
-      color: white; border-radius: 12px; padding: 12px 16px;
-      box-shadow: 0 8px 32px rgba(0,0,0,0.3); font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-      font-size: 13px; display: flex; align-items: center; gap: 10px;
-      cursor: pointer; transition: transform 0.2s, box-shadow 0.2s;
-      max-width: 360px; border: 1px solid rgba(255,255,255,0.1);
-    " id="jt-overlay-pill">
-      <div style="
-        background: #3b82f6; border-radius: 8px; width: 32px; height: 32px;
-        display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px;
-        flex-shrink: 0;
-      ">${detection.applications.length}</div>
-      <div>
-        <div style="font-weight: 600; font-size: 13px;">Job Tracker</div>
-        <div style="opacity: 0.7; font-size: 11px;">
-          ${detection.applications.length} app${detection.applications.length !== 1 ? 's' : ''} found
-          ${updatedCount > 0 ? ` · ${updatedCount} with status updates` : ''}
-          · ${detection.platform}
-        </div>
-      </div>
-      <div style="
-        background: #10b981; color: white; border-radius: 6px; padding: 6px 12px;
-        font-size: 11px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
-      " id="jt-sync-btn">Sync</div>
-      <div style="
-        opacity: 0.4; cursor: pointer; padding: 4px; font-size: 16px;
-        line-height: 1; flex-shrink: 0;
-      " id="jt-close-btn">\u2715</div>
-    </div>
-  `;
+  const container = makeEl('div', {}, undefined, 'jt-portal-overlay');
+  const pill = makeEl('div', {
+    position: 'fixed', bottom: '20px', right: '20px', zIndex: '999999',
+    background: 'linear-gradient(135deg, #1e293b 0%, #334155 100%)',
+    color: 'white', borderRadius: '12px', padding: '12px 16px',
+    boxShadow: '0 8px 32px rgba(0,0,0,0.3)',
+    fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+    fontSize: '13px', display: 'flex', alignItems: 'center', gap: '10px',
+    cursor: 'pointer', transition: 'transform 0.2s, box-shadow 0.2s',
+    maxWidth: '360px', border: '1px solid rgba(255,255,255,0.1)',
+  }, undefined, 'jt-overlay-pill');
 
+  const countBadge = makeEl('div', {
+    background: '#3b82f6', borderRadius: '8px', width: '32px', height: '32px',
+    display: 'flex', alignItems: 'center', justifyContent: 'center',
+    fontWeight: '700', fontSize: '14px', flexShrink: '0',
+  }, String(detection.applications.length));
+
+  const infoWrap = makeEl('div', {});
+  const infoTitle = makeEl('div', { fontWeight: '600', fontSize: '13px' }, 'Job Tracker');
+  const plural = detection.applications.length !== 1 ? 's' : '';
+  const updatesText = updatedCount > 0 ? ` · ${updatedCount} with status updates` : '';
+  const infoSub = makeEl(
+    'div',
+    { opacity: '0.7', fontSize: '11px' },
+    `${detection.applications.length} app${plural} found${updatesText} · ${detection.platform}`,
+  );
+  infoWrap.append(infoTitle, infoSub);
+
+  const syncBtn = makeEl('div', {
+    background: '#10b981', color: 'white', borderRadius: '6px', padding: '6px 12px',
+    fontSize: '11px', fontWeight: '600', whiteSpace: 'nowrap', flexShrink: '0',
+  }, 'Sync', 'jt-sync-btn');
+
+  const closeBtn = makeEl('div', {
+    opacity: '0.4', cursor: 'pointer', padding: '4px',
+    fontSize: '16px', lineHeight: '1', flexShrink: '0',
+  }, '\u2715', 'jt-close-btn');
+
+  pill.append(countBadge, infoWrap, syncBtn, closeBtn);
+  container.appendChild(pill);
   document.body.appendChild(container);
 
-  const pill = document.getElementById('jt-overlay-pill');
-  pill?.addEventListener('mouseenter', () => {
+  pill.addEventListener('mouseenter', () => {
     pill.style.transform = 'translateY(-2px)';
     pill.style.boxShadow = '0 12px 40px rgba(0,0,0,0.4)';
   });
-  pill?.addEventListener('mouseleave', () => {
+  pill.addEventListener('mouseleave', () => {
     pill.style.transform = '';
     pill.style.boxShadow = '0 8px 32px rgba(0,0,0,0.3)';
   });
 
-  document.getElementById('jt-close-btn')?.addEventListener('click', (e) => {
+  closeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     container.remove();
   });
 
-  document.getElementById('jt-sync-btn')?.addEventListener('click', (e) => {
+  syncBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    const btn = document.getElementById('jt-sync-btn');
-    if (btn) {
-      btn.textContent = 'Syncing\u2026';
-      btn.style.background = '#6b7280';
-    }
+    syncBtn.textContent = 'Syncing\u2026';
+    syncBtn.style.background = '#6b7280';
     try {
+      if (!chrome.runtime?.id) {
+        syncBtn.textContent = 'Reload page';
+        syncBtn.style.background = '#ef4444';
+        return;
+      }
       chrome.runtime.sendMessage({ type: 'SYNC_APPLICATIONS', data: detection }, (res) => {
-        void chrome.runtime.lastError;
-        if (res?.error && btn) {
-          btn.textContent = 'Sync failed';
-          btn.style.background = '#ef4444';
-          btn.title = res.error;
+        const lastErr = chrome.runtime.lastError;
+        if (lastErr || res?.error) {
+          syncBtn.textContent = 'Sync failed';
+          syncBtn.style.background = '#ef4444';
+          syncBtn.title = res?.error || lastErr?.message || 'Extension message failed';
         }
       });
     } catch {
-      if (btn) {
-        btn.textContent = 'Reload page';
-        btn.style.background = '#ef4444';
-      }
+      syncBtn.textContent = 'Reload page';
+      syncBtn.style.background = '#ef4444';
     }
   });
 }
 
-// Run after page load
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => setTimeout(runDetection, 1500));
-} else {
-  setTimeout(runDetection, 1500);
+function scheduleDetection() {
+  setTimeout(() => {
+    runDetection();
+    if (!lastDetection || lastDetection.applications.length === 0) {
+      setTimeout(runDetection, 2500);
+    }
+  }, 1000);
 }
 
-// Re-run on SPA navigation (Workday, Amazon, LinkedIn are SPAs)
-let lastUrl = location.href;
-new MutationObserver(() => {
-  if (location.href !== lastUrl) {
-    lastUrl = location.href;
-    document.getElementById('jt-portal-overlay')?.remove();
-    lastDetection = null;
-    setTimeout(runDetection, 1500);
-  }
-}).observe(document.documentElement, { childList: true, subtree: true });
+// Guard against duplicate listeners/observers when injected via chrome.scripting.executeScript
+interface WindowWithJT extends Window {
+  __jtDetectorInitialized?: boolean;
+}
+const jtWindow = window as WindowWithJT;
 
-// Also re-run on tab clicks (e.g. clicking between Active / Archived on Amazon, Inactive on Workday)
-document.addEventListener('click', (e) => {
-  const target = e.target as HTMLElement;
-  if (!target) return;
-  const text = (target.textContent || '').trim();
-  if (
-    /^(Active|Archived|Inactive|Submitted|Withdrawn|Closed)(\s*\(\d+\))?$/i.test(text) ||
-    target.closest('[role="tab"]') ||
-    target.closest('.nav-tabs') ||
-    target.closest('button[class*="tab"]')
-  ) {
-    document.getElementById('jt-portal-overlay')?.remove();
-    lastDetection = null;
-    setTimeout(runDetection, 1000);
+if (!jtWindow.__jtDetectorInitialized) {
+  jtWindow.__jtDetectorInitialized = true;
+
+  if (chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (msg.type === 'GET_DETECTION') {
+        if (!lastDetection || !lastDetection.isPortal || lastDetection.applications.length === 0) {
+          runDetection();
+        }
+        sendResponse(lastDetection);
+        return false;
+      }
+      if (msg.type === 'RE_DETECT') {
+        document.getElementById('jt-portal-overlay')?.remove();
+        runDetection();
+        sendResponse(lastDetection);
+        return false;
+      }
+      if (msg.type === 'SYNC_RESULT') {
+        const btn = document.getElementById('jt-sync-btn');
+        if (btn) {
+          if (msg.data?.error) {
+            btn.textContent = 'Connect / Retry';
+            btn.style.background = '#ef4444';
+            btn.title = msg.data.error;
+          } else {
+            btn.textContent = `\u2713 ${msg.data?.updated ?? 0} updated`;
+            btn.style.background = '#10b981';
+          }
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+      return false;
+    });
   }
-});
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', scheduleDetection);
+  } else {
+    scheduleDetection();
+  }
+
+  // Re-run on SPA navigation or late async table rendering
+  let lastUrl = location.href;
+  let mutationDebounce: ReturnType<typeof setTimeout> | null = null;
+  if (document.documentElement) {
+    new MutationObserver(() => {
+      if (location.href !== lastUrl) {
+        lastUrl = location.href;
+        document.getElementById('jt-portal-overlay')?.remove();
+        lastDetection = null;
+        setTimeout(runDetection, 1200);
+        return;
+      }
+      if (!lastDetection || lastDetection.applications.length === 0) {
+        if (mutationDebounce) clearTimeout(mutationDebounce);
+        mutationDebounce = setTimeout(runDetection, 800);
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  // Also re-run on tab clicks (e.g. clicking between Active / Archived on Amazon, Inactive on Workday)
+  document.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const text = (target.textContent || '').trim();
+    if (
+      /^(Active|Archived|Inactive|Submitted|Withdrawn|Closed)(\s*\(\d+\))?$/i.test(text) ||
+      target.closest('[role="tab"]') ||
+      target.closest('.nav-tabs') ||
+      target.closest('button[class*="tab"]')
+    ) {
+      document.getElementById('jt-portal-overlay')?.remove();
+      lastDetection = null;
+      setTimeout(runDetection, 1000);
+    }
+  });
+}
