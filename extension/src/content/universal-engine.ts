@@ -36,6 +36,8 @@ export function isLikelyCandidateDashboard(doc: Document): boolean {
 // ── Status-bearing text detection ───────────────────────────────
 const STATUS_KEYWORDS = /applied|submitted|rejected|inactive|archived|interview|offer|under review|closed|screening|assessment|withdrawn|not selected|in progress|pending|reviewing|declined/i;
 
+const INVALID_JOB_TITLES = /^(?:Company|Role|Status|Response|Interview|Applied|Last Activity|Actions|Action|Date|Job Title|Location|Requisition|Req ID|Details|Options|Actions taken|Filter|Sort by)$/i;
+
 // ── Universal Application Extraction ────────────────────────────
 export function extractUniversalApplications(doc: Document): ExtractedApplication[] {
   const apps: ExtractedApplication[] = [];
@@ -43,11 +45,15 @@ export function extractUniversalApplications(doc: Document): ExtractedApplicatio
   // Strategy 1: Table rows
   const tables = doc.querySelectorAll('table');
   tables.forEach(table => {
-    const rows = table.querySelectorAll('tbody tr, tr');
+    // Only query data rows, never thead or th rows
+    const rows = table.querySelectorAll('tbody tr');
     if (rows.length < 1) return;
 
     rows.forEach(row => {
-      const cells = row.querySelectorAll('td, th');
+      // Skip if this row contains table header cells
+      if (row.querySelector('th') || row.closest('thead')) return;
+
+      const cells = row.querySelectorAll('td');
       if (cells.length < 2) return;
 
       let title = '';
@@ -56,19 +62,19 @@ export function extractUniversalApplications(doc: Document): ExtractedApplicatio
       let reqId = '';
 
       cells.forEach(cell => {
-        const text = cell.textContent?.trim() || '';
-        if (!title && text.length > 5 && text.length < 120 && /^[A-Z]/.test(text) && !STATUS_KEYWORDS.test(text)) {
+        const text = (cell.innerText || cell.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!title && text.length > 3 && text.length < 120 && /^[A-Z]/.test(text) && !STATUS_KEYWORDS.test(text) && !INVALID_JOB_TITLES.test(text)) {
           title = text;
         } else if (!status && STATUS_KEYWORDS.test(text)) {
           status = text;
-        } else if (!date && /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(text)) {
+        } else if (!date && /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}/i.test(text)) {
           date = text;
         } else if (!reqId && /^[A-Z0-9\-]{4,20}$/i.test(text)) {
           reqId = text;
         }
       });
 
-      if (title && status) {
+      if (title && status && !INVALID_JOB_TITLES.test(title)) {
         apps.push({
           jobTitle: title,
           statusRaw: status,

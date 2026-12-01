@@ -57,16 +57,21 @@ function extractFirstMatch(text: string, patterns: RegExp[]): string | undefined
   return undefined;
 }
 
-function isNonApplicationEmail(subject: string, sender: string): boolean {
+function isNonApplicationEmail(subject: string, sender: string, bodyText = ''): boolean {
   if (
     /verification code|one-time passcode|security code|verify your email|reset your password|password reset|login verification|account verification|\botp\b/i.test(subject) ||
     /job alert|jobs matching your preferences|new jobs posted|recommended jobs|jobs you may be interested in|daily job alert/i.test(subject) ||
     /submit your projects by|new jobs in|practice could lead to/i.test(subject) ||
-    /we have new opportunities you may be interested in/i.test(subject) ||
-    /confirm your email address|two-step verification/i.test(subject) ||
-    /verify your candidate account|create your candidate home/i.test(subject) ||
-    /\bapply now\b/i.test(subject)
+    /we have new opportunities you may be interested in|new job opportunities at|career postings alert|\b\d+\+\s*new job\(s\)|immediate requirement for/i.test(subject) ||
+    /confirm your (?:email address|.*career profile email address)|two-step verification|security alert|security notice|pricing update/i.test(subject) ||
+    /verify your candidate account|create your candidate home|continue to apply for the job/i.test(subject) ||
+    /\bapply now\b/i.test(subject) ||
+    /we saved a draft of your job application/i.test(bodyText)
   ) {
+    return true;
+  }
+  // Promotional / job-board digest no-reply senders
+  if (/jobalerts-noreply@linkedin\.com|newsletters-noreply@linkedin\.com|recommendationnc@naukri\.com|noreply@njoyn\.com|jobs2web\.com|match\.indeed\.com/i.test(sender)) {
     return true;
   }
   // The user's own replies/forwards from a personal mailbox
@@ -298,6 +303,61 @@ export function googleFormApplication(subject: string, bodyText = ''): { company
   return { companyName, jobTitle: rest ? rest.slice(0, 80) : GENERIC_TITLE };
 }
 
+export function extractEmailMetadata(subject: string, sender: string, bodyText: string): {
+  companyName: string;
+  jobTitle: string;
+  requisitionId?: string;
+} {
+  const fullText = `${subject}\n${bodyText}`;
+  const portalInfo = extractPortalInfo(fullText);
+  const requisitionId = extractFirstMatch(fullText, REQUISITION_ID_PATTERNS);
+
+  let companyName = extractCompanyFromSender(sender, fullText) || '';
+
+  if (!companyName || INVALID_COMPANIES.has(companyName.toLowerCase())) {
+    const fromSubject = extractFirstMatch(subject, COMPANY_EXTRACTION_PATTERNS);
+    if (fromSubject) companyName = cleanCompanyName(fromSubject);
+  }
+
+  if ((!companyName || INVALID_COMPANIES.has(companyName.toLowerCase())) && portalInfo?.tenant) {
+    companyName = formatTenantName(portalInfo.tenant);
+  }
+
+  if (!companyName || companyName.length < 2 || INVALID_COMPANIES.has(companyName.toLowerCase())) {
+    const fromBody = extractFirstMatch(bodyText, COMPANY_EXTRACTION_PATTERNS);
+    if (fromBody) companyName = cleanCompanyName(fromBody);
+  }
+
+  if (!companyName || companyName.length < 2 || INVALID_COMPANIES.has(companyName.toLowerCase())) {
+    companyName = 'Unknown Company';
+  }
+
+  const rawJobTitle =
+    extractFirstMatch(subject, [
+      /your application\s*\|\s*([A-Za-z0-9\s\-_/&,]+?)(?:\s+[A-Z0-9]{5,}|\s+at|\s*$)/i,
+      /update on your application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+at|\s*\(|\.|\s*$)/i,
+      /application for (?:our\s+|the\s+)?([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+(?:role|position|opening)|\s*[-–]\s*thank you|\s*\(|\.|\s*$)/i,
+      /application (?:received|submitted)\s+for\s+(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
+      /recent job application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*#?\d+|\s*$)/i,
+      /job application to [^:]+:\s*([A-Za-z0-9\s\-_/&,]+)/i,
+      /job application to [^-–]+[-–]\s*([A-Za-z0-9\s\-_/&,]+)/i,
+      /job application update:\s*(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
+      /thanks for applying to (?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*[A-Z0-9\-_]+)?\s+at\s+/i,
+      /application status update for\s+([A-Za-z0-9\s\-_/&,]+?)(?:[-–]|\(|$)/i,
+      /thank you for applying to\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+(?:at|with|-|–)\s+[A-Z]|\s*\(|\s*$)/i,
+      /interview (?:for|regarding)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s+position|\s+role|\s+at|\s*$)/i,
+    ]) ||
+    extractFirstMatch(subject, JOB_TITLE_PATTERNS) ||
+    extractFirstMatch(bodyText, JOB_TITLE_PATTERNS) ||
+    'Position Applied';
+
+  return {
+    companyName,
+    jobTitle: cleanJobTitle(rawJobTitle, companyName),
+    requisitionId,
+  };
+}
+
 // ── Main parse function ────────────────────────────────────────
 export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
   const bodyText = msg.bodyText || stripHtml(msg.bodyHtml || '');
@@ -316,7 +376,7 @@ export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
   }
 
   // Filter out OTP, verification codes, and job alert emails
-  if (isNonApplicationEmail(msg.subject, msg.sender)) {
+  if (isNonApplicationEmail(msg.subject, msg.sender, bodyText)) {
     return null;
   }
 
@@ -329,58 +389,7 @@ export function parseEmail(msg: RawGmailMessage): ParsedApplication | null {
   const portalInfo = extractPortalInfo(fullText);
   const { eventType, statusHint } = classifyEmail(msg.subject, bodyText);
 
-  // Requisition ID
-  const requisitionId = extractFirstMatch(fullText, REQUISITION_ID_PATTERNS);
-
-  // ── Company Name Prioritization ──
-  let companyName = '';
-
-  // 1. Sender extraction (most accurate for Workday & corporate emails!)
-  companyName = extractCompanyFromSender(msg.sender, fullText) || '';
-
-  // 2. Check subject patterns (e.g. "Thank you for applying to Silicon Labs")
-  if (!companyName || INVALID_COMPANIES.has(companyName.toLowerCase())) {
-    const fromSubject = extractFirstMatch(msg.subject, COMPANY_EXTRACTION_PATTERNS);
-    if (fromSubject) companyName = cleanCompanyName(fromSubject);
-  }
-
-  // 3. Check portal tenant / slug
-  if ((!companyName || INVALID_COMPANIES.has(companyName.toLowerCase())) && portalInfo?.tenant) {
-    companyName = formatTenantName(portalInfo.tenant);
-  }
-
-  // 4. Check body patterns
-  if (!companyName || INVALID_COMPANIES.has(companyName.toLowerCase())) {
-    const fromBody = extractFirstMatch(bodyText, COMPANY_EXTRACTION_PATTERNS);
-    if (fromBody) companyName = cleanCompanyName(fromBody);
-  }
-
-  // Fallback
-  if (!companyName || companyName.length < 2 || INVALID_COMPANIES.has(companyName.toLowerCase())) {
-    companyName = 'Unknown Company';
-  }
-
-  // ── Job Title Prioritization ──
-  let rawJobTitle =
-    extractFirstMatch(msg.subject, [
-      /your application\s*\|\s*([A-Za-z0-9\s\-_/&,]+?)(?:\s+[A-Z0-9]{5,}|\s+at|\s*$)/i,
-      /update on your application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+at|\s*\(|\.|\s*$)/i,
-      /application for (?:our\s+|the\s+)?([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+(?:role|position|opening)|\s*[-–]\s*thank you|\s*\(|\.|\s*$)/i,
-      /application (?:received|submitted)\s+for\s+(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
-      /recent job application for\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*#?\d+|\s*$)/i,
-      /job application to [^:]+:\s*([A-Za-z0-9\s\-_/&,]+)/i,
-      /job application to [^-–]+[-–]\s*([A-Za-z0-9\s\-_/&,]+)/i,
-      /job application update:\s*(?:[A-Z0-9\-_]+\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*\(|\s*$)/i,
-      /thanks for applying to (?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s*[-–]\s*[A-Z0-9\-_]+)?\s+at\s+/i,
-      /application status update for\s+([A-Za-z0-9\s\-_/&,]+?)(?:[-–]|\(|$)/i,
-      /thank you for applying to\s+([A-Za-z0-9\s\-_/&,]+?)(?:\s+(?:at|with|-|–)\s+[A-Z]|\s*\(|\s*$)/i,
-      /interview (?:for|regarding)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,]+?)(?:\s+position|\s+role|\s+at|\s*$)/i,
-    ]) ||
-    extractFirstMatch(msg.subject, JOB_TITLE_PATTERNS) ||
-    extractFirstMatch(bodyText, JOB_TITLE_PATTERNS) ||
-    'Position Applied';
-
-  const jobTitle = cleanJobTitle(rawJobTitle, companyName);
+  const { companyName, jobTitle, requisitionId } = extractEmailMetadata(msg.subject, msg.sender, bodyText);
 
   // Format portal tenant display
   let portalTenant = portalInfo?.tenant;

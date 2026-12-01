@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, Component, type ReactNode } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { BriefcaseBusiness, Mail, Search, ShieldCheck, Bell, ArrowRight, AlertTriangle } from 'lucide-react';
 import { api, AuthStatus, signInWithGoogle } from './api/client';
@@ -114,6 +114,27 @@ function AuthScreen() {
   );
 }
 
+class RouteErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="card" style={{ padding: 'var(--space-6)', maxWidth: 600 }}>
+          <h3 style={{ color: 'var(--status-rejected)', marginBottom: 'var(--space-2)' }}>Something went wrong rendering this view</h3>
+          <p className="text-small" style={{ color: 'var(--text-secondary)', marginBottom: 'var(--space-4)' }}>
+            {this.state.error.message}
+          </p>
+          <button className="btn btn-primary btn-sm" onClick={() => this.setState({ error: null })}>
+            Try again
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null | false>(null);
   const authenticated = auth === null ? null : !!auth;
@@ -198,14 +219,16 @@ export default function App() {
               <button className="btn btn-primary btn-sm" onClick={() => signInWithGoogle()}>Reconnect Gmail</button>
             </div>
           )}
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/applications" element={<ApplicationList />} />
-            <Route path="/notifications" element={<NotificationCenter onRead={() => setUnreadCount(0)} />} />
-            <Route path="/settings" element={<Settings auth={auth || undefined} />} />
-            <Route path="/privacy" element={<Privacy />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <RouteErrorBoundary>
+            <Routes>
+              <Route path="/" element={<Dashboard />} />
+              <Route path="/applications" element={<ApplicationList />} />
+              <Route path="/notifications" element={<NotificationCenter onRead={() => setUnreadCount(0)} />} />
+              <Route path="/settings" element={<Settings auth={auth || undefined} />} />
+              <Route path="/privacy" element={<Privacy />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </RouteErrorBoundary>
         </main>
 
         <CommandPalette

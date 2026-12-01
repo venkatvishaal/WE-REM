@@ -21,6 +21,53 @@ async function setConfig(config: Partial<ExtensionConfig>): Promise<ExtensionCon
   return updated;
 }
 
+// ── Auto-Connect / Token generation ─────────────────────────────
+async function autoConnectTracker(): Promise<any> {
+  const config = await getConfig();
+  const url = config.apiUrl || 'http://localhost:3001';
+
+  // 1. If we already have a token, test with /ping
+  if (config.token) {
+    try {
+      const ping = await apiRequest('/ping');
+      return ping;
+    } catch {
+      // Token might be invalid or expired; try session-based pairing below
+    }
+  }
+
+  // 2. Try fetching a fresh token from Job Tracker using the browser's active session
+  try {
+    const res = await fetch(`${url}/api/extension/token`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.token) {
+        await setConfig({ token: data.token, apiUrl: url });
+        return { connected: true, autoConnected: true, userId: data.userId };
+      }
+    }
+  } catch {
+    // Server unreachable
+  }
+
+  throw new Error('Not connected. Generate a token in Job Tracker Settings, or log in at http://localhost:5173.');
+}
+
+async function checkOrAutoConnect(): Promise<any> {
+  const config = await getConfig();
+  if (config.token) {
+    try {
+      return await apiRequest('/ping');
+    } catch {
+      // Token expired; try auto-connect
+    }
+  }
+  return await autoConnectTracker();
+}
+
 // ── API communication ───────────────────────────────────────────
 async function apiRequest(path: string, body?: object): Promise<any> {
   const config = await getConfig();
@@ -72,47 +119,67 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         updateBadge(tabId, msg.data);
       }
       sendResponse({ ok: true });
-      return true;
+      return false;
 
     case 'GET_DETECTION':
       if (msg.tabId) {
         sendResponse(tabDetections.get(msg.tabId) || null);
       } else if (tabId) {
         sendResponse(tabDetections.get(tabId) || null);
+      } else {
+        sendResponse(null);
       }
-      return true;
+      return false;
 
     case 'SYNC_APPLICATIONS':
       syncApplications(msg.data, tabId)
         .then(result => {
           sendResponse(result);
           if (tabId) {
-            chrome.tabs.sendMessage(tabId, { type: 'SYNC_RESULT', data: result });
+            chrome.tabs.sendMessage(tabId, { type: 'SYNC_RESULT', data: result }).catch(() => {});
           }
         })
-        .catch(err => sendResponse({ error: err.message }));
+        .catch(err => {
+          const errMsg = err?.message || 'Sync failed';
+          sendResponse({ error: errMsg });
+          if (tabId) {
+            chrome.tabs.sendMessage(tabId, { type: 'SYNC_RESULT', data: { error: errMsg } }).catch(() => {});
+          }
+        });
       return true;
 
     case 'IMPORT_APPLICATION':
       apiRequest('/import', msg.data)
         .then(result => sendResponse(result))
-        .catch(err => sendResponse({ error: err.message }));
+        .catch(err => sendResponse({ error: err?.message || 'Import failed' }));
       return true;
 
     case 'GET_CONFIG':
-      getConfig().then(sendResponse);
+      getConfig()
+        .then(sendResponse)
+        .catch(() => sendResponse(DEFAULT_CONFIG));
       return true;
 
     case 'SAVE_CONFIG':
-      setConfig(msg.data).then(sendResponse);
+      setConfig(msg.data)
+        .then(sendResponse)
+        .catch(err => sendResponse({ error: err?.message || 'Save failed' }));
       return true;
 
     case 'PING':
-      apiRequest('/ping')
+      checkOrAutoConnect()
+        .then(result => sendResponse(result))
+        .catch(err => sendResponse({ error: err.message }));
+      return true;
+
+    case 'AUTO_CONNECT':
+      autoConnectTracker()
         .then(result => sendResponse(result))
         .catch(err => sendResponse({ error: err.message }));
       return true;
   }
+
+  return false;
 });
 
 async function syncApplications(detection: PortalDetection, tabId?: number): Promise<SyncResult> {

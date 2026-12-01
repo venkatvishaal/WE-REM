@@ -20,6 +20,11 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "http://0.0.0.0/*"
+      ],
       "js": ["dist/content/detector.js"],
       "run_at": "document_idle"
     }

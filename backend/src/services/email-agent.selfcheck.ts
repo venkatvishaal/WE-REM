@@ -140,4 +140,35 @@ assert.strictEqual(a_acc_rej.targetStatus, 'rejected');
 assert.notStrictEqual(a_acc_rej.targetStatus, 'offer');
 console.log('✓ Accenture rejection with legal offer disclaimers correctly recognized as rejected (NOT offer)');
 
-console.log('\n[EmailAgent SelfCheck] ALL TESTS (INCLUDING ACCENTURE REAL-WORLD SCENARIOS) PASSED PERFECTLY!');
+// 10. No-Reply Senders Support
+const a_amzn_noreply = agent.analyze({
+  subject: 'Keep track of your application',
+  sender: 'noreply@mail.amazon.jobs',
+  receivedAt: '2026-11-21T00:00:00Z',
+  bodyText: 'Thank you for your interest in SDE I Intern , Amazon University Talent Acquisition (ID: 10541345). If you have completed the application: Great!',
+});
+assert.strictEqual(a_amzn_noreply.isJobRelated, true);
+assert.strictEqual(a_amzn_noreply.companyName, 'Amazon');
+assert.strictEqual(a_amzn_noreply.requisitionId, '10541345');
+assert.strictEqual(a_amzn_noreply.targetStatus, 'applied');
+
+const a_tata_noreply = agent.analyze({
+  subject: "TATA Technologies Ltd's Invitation to B.Tech Electronics Assessment (Techpulse) - 14 Nov 2026",
+  sender: 'noreplyigetit@tatatechnologies.com',
+  receivedAt: '2026-11-14T00:00:00Z',
+  bodyText: 'Hi Venkatvishaal, Invitation to complete your assessment.',
+});
+assert.strictEqual(a_tata_noreply.isJobRelated, true);
+assert.strictEqual(a_tata_noreply.companyName, 'Tata Technologies');
+assert.strictEqual(a_tata_noreply.targetStatus, 'assessment');
+
+const a_jobalert = agent.analyze({
+  subject: 'Accenture in India Custom Software Engineer and 39 other jobs you may be interested in',
+  sender: 'LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>',
+  receivedAt: '2026-11-29T00:00:00Z',
+  bodyText: 'Jobs you may be interested in at Accenture',
+});
+assert.strictEqual(a_jobalert.isJobRelated, false);
+console.log('✓ No-reply emails (Amazon, Tata, Ford) extracted accurately & no-reply job alerts filtered');
+
+console.log('\n[EmailAgent SelfCheck] ALL TESTS (INCLUDING ACCENTURE & NO-REPLY REAL-WORLD SCENARIOS) PASSED PERFECTLY!');

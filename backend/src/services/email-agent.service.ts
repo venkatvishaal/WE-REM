@@ -9,7 +9,7 @@ import {
   POSITION_FILLED_BODY_PATTERN,
   INTERVIEW_BODY_PATTERN,
 } from '../utils/workday-patterns';
-import { parseEmail, stripHtml } from './parser.service';
+import { parseEmail, extractEmailMetadata, stripHtml } from './parser.service';
 
 export type TargetApplicationStatus =
   | 'applied'
@@ -184,14 +184,19 @@ const INTERVIEW_INVITE_PATTERNS = [
 // Assessment patterns (coding test, cognitive test, HackerRank, etc.)
 const ASSESSMENT_PATTERNS = [
   /\b(?:online|coding|technical|skills?|cognitive|aptitude) assessment\b/i,
+  /\baptitude.{0,25}assessment\b/i,
+  /\binvitation to .{0,50}(?:assessment|casestudy|case study)\b/i,
+  /\binvite to submit .{0,30}(?:casestudy|case study|assignment|test)\b/i,
+  /\bassessment credential/i,
+  /\bparticipation confirmation in assessments\b/i,
   /\b(?:online|coding|technical) test\b/i,
   /\bcoding challenge\b/i,
-  /\bhackerrank\b/i,
-  /\bcodility\b/i,
+  /\bhackerrank\s+(?:test|assessment|challenge|coding|invite|invitation)\b/i,
+  /\bcodility\s+(?:test|assessment|challenge|invite|invitation)\b/i,
   /\bshl assessment\b/i,
   /\bhirevue assessment\b/i,
-  /\bpymetrics\b/i,
-  /\bmettl\b/i,
+  /\bpymetrics\s+(?:assessment|games?|test|invite)\b/i,
+  /\bmettl\s+(?:assessment|test|invite)\b/i,
   /\btake.?home (?:test|assignment|project|challenge)\b/i,
   /\bwelcome to amazon assessments\b/i,
   /\breminder to complete your (?:amazon )?assessment\b/i,
@@ -216,18 +221,24 @@ const SCREENING_PATTERNS = [
 // Application submission confirmation
 const APPLIED_PATTERNS = [
   /\bthank.?you (?:for )?(?:apply|applying|application|interest)\b/i,
+  /\bthanks for (?:apply|applying|your application)\b/i,
   /\bapplication (?:received|submitted|confirmation|acknowledgment|success)\b/i,
+  /\bkeep track of your application\b/i,
   /\bwe (?:have )?received your application\b/i,
   /\bsuccessfully submitted\b/i,
   /\bconfirming your application\b/i,
 ];
 
-// Non-job patterns to ignore
+// Non-job patterns to ignore (newsletters, job alerts, promos, verification codes, drafts)
 const NON_JOB_PATTERNS = [
-  /\bone-time pass(?:code|word)|\botp\b|verification code|verify your email|reset your password|login verification/i,
-  /\bjob alert|jobs matching your preferences|new jobs posted|recommended jobs|daily job alert/i,
-  /\bcompete in weekly contest|webinar|hackathon by|join discord|black friday|sale ends\b/i,
-  /\bnewsletters-noreply|donotreply@tryhackme|info\.paperpal\b/i,
+  /\bone-time pass(?:code|word)|\botp\b|verification code|verify your email|verify your candidate account|reset your password|login verification|security code/i,
+  /\bsecurity alert\b|\bsecurity notice\b|\bpricing update\b|confirm your .*email address/i,
+  /\bjob alert|jobs matching your preferences|new jobs posted|recommended jobs|jobs you may be interested in|daily job alert|\b\d+\+\s*new job\(s\)|new job opportunities|career postings alert|immediate requirement for|\bapply now\b|applications invited/i,
+  /\bcompete in weekly contest|webinar|hackathon by|join discord|black friday|cyber monday|white friday|sale ends\b/i,
+  /\bcontinue to apply for the job\b|\bwe saved a draft of your job application\b/i,
+  /^(?:re|fwd?|fw):.*@(?:gmail|yahoo|outlook|hotmail)\./i,
+  /jobalerts-noreply@linkedin\.com|newsletters-noreply@linkedin\.com|recommendationnc@naukri\.com|noreply@njoyn\.com|jobs2web\.com|match\.indeed\.com/i,
+  /donotreply@tryhackme|info\.paperpal|e\.udemymail\.com|noreply@leetcode\.com|no-reply@lablab\.build|noreply@medium\.com|noreply@glassdoor\.com|noreply@unstop\.news|noreply@wfglobal\.org|no-reply@render\.com|accounts\.google\.com|CloudPlatform-noreply@google\.com|noreply@github\.com|welcome@supabase\.com|streaks@chess\.com|noreply@codingame\.com|DoNotReply@acciojob\.com|kickresume\.com|coursecareers\.com|comptia\.org|pinterest\.com|devinterview\.ai|codecademy\.com/i,
 ];
 
 export class EmailContextAgent {
@@ -246,7 +257,8 @@ export class EmailContextAgent {
     const fullText = `${subject}\n${bodyClean}`;
 
     // 1. Is it job related?
-    const isNonJob = NON_JOB_PATTERNS.some((p) => p.test(subject) || p.test(email.sender));
+    const isNonJob = NON_JOB_PATTERNS.some((p) => p.test(subject) || p.test(email.sender) || p.test(rawBody.slice(0, 600))) ||
+      (/^(?:re|fwd?|fw):/i.test(subject) && /@(?:gmail|yahoo|outlook|hotmail)\./i.test(email.sender));
     if (isNonJob) {
       return {
         isJobRelated: false,
@@ -260,7 +272,7 @@ export class EmailContextAgent {
       };
     }
 
-    // 2. Extract standard parsed fields as foundation
+    // 2. Extract standard parsed fields (and fallback metadata for custom no-reply emails)
     const parsed = parseEmail({
       id: 'agent_eval',
       threadId: '',
@@ -272,9 +284,10 @@ export class EmailContextAgent {
       labelIds: [],
     });
 
-    const companyName = parsed?.companyName || 'Unknown Company';
-    let jobTitle = parsed?.jobTitle || 'Position Applied';
-    const requisitionId = parsed?.requisitionId;
+    const fallbackMeta = !parsed ? extractEmailMetadata(subject, email.sender, rawBody) : null;
+    const companyName = parsed?.companyName || fallbackMeta?.companyName || 'Unknown Company';
+    const jobTitle = parsed?.jobTitle || fallbackMeta?.jobTitle || 'Position Applied';
+    const requisitionId = parsed?.requisitionId || fallbackMeta?.requisitionId;
 
     // 3. Contextual Decision Engine (evaluating against user's 8 statuses)
     let targetStatus: TargetApplicationStatus = 'applied';
@@ -365,12 +378,27 @@ export class EmailContextAgent {
       keySnippet = extractSnippetAround(fullText, match) || subject;
     }
 
-    // ── Tier 8: Default Applied Confirmation ──
-    else {
+    // ── Tier 8: Explicit Applied Confirmation or Known Parsed App Email ──
+    else if (parsed || APPLIED_PATTERNS.some((p) => p.test(fullText))) {
       targetStatus = 'applied';
       confidence = 0.80;
       reasoning = 'Application submitted and acknowledged';
       keySnippet = subject;
+    }
+
+    // If neither parseEmail nor any job-application contextual signal matched, ignore noise
+    else {
+      return {
+        isJobRelated: false,
+        companyName,
+        jobTitle,
+        requisitionId,
+        targetStatus: 'applied',
+        confidence: 0,
+        reasoning: 'Not an active job application status email',
+        keySnippet: '',
+        actionRequired: false,
+      };
     }
 
     return {
@@ -496,9 +524,28 @@ export class EmailContextAgent {
 
       const prevStatus = app.status;
       const newStatus = analysis.targetStatus;
-      const statusNeedsUpdate = prevStatus !== newStatus && (
-        canTransitionStatus(prevStatus, newStatus) ||
-        ['rejected', 'position_filled', 'interview', 'interviewed', 'offer', 'assessment'].includes(newStatus)
+      const stageRank: Record<string, number> = {
+        applied: 1,
+        acknowledged: 1,
+        under_review: 2,
+        screening: 2,
+        assessment: 3,
+        interview: 4,
+        interviewed: 5,
+        offer: 6,
+        rejected: 7,
+        position_filled: 7,
+        withdrawn: 7,
+      };
+      const prevRank = stageRank[prevStatus] ?? 0;
+      const nextRank = stageRank[newStatus] ?? 0;
+      const isTerminalStatus = ['rejected', 'position_filled', 'withdrawn', 'offer'].includes(prevStatus);
+      const isStrictlyNewerThanActivity =
+        Date.parse(em.received_at) > Date.parse(app.last_activity_at || app.applied_at || '1970-01-01') + 60_000;
+      // Move forward monotonically; only allow lateral/round-2 interview moves for genuinely newer emails
+      const statusNeedsUpdate = prevStatus !== newStatus && !isTerminalStatus && (
+        nextRank > prevRank ||
+        (isStrictlyNewerThanActivity && canTransitionStatus(prevStatus, newStatus))
       );
 
       // Check if job title can be upgraded

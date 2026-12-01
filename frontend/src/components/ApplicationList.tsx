@@ -31,12 +31,25 @@ const STATUS_DOT_CLASSES: Record<string, string> = {
 
 const days = (n?: number | null) => `${n ?? 0} day${n === 1 ? '' : 's'}`;
 
-function formatAgo(iso?: string) {
+function safeFormatDate(iso?: string | null, fmt = 'd MMM yyyy'): string {
   if (!iso) return '—';
   try {
-    return `${formatDistanceToNow(parseISO(iso))} ago`;
+    const parsed = parseISO(iso);
+    if (isNaN(parsed.getTime())) return '—';
+    return format(parsed, fmt);
   } catch {
-    return iso;
+    return '—';
+  }
+}
+
+function formatAgo(iso?: string | null) {
+  if (!iso) return '—';
+  try {
+    const parsed = parseISO(iso);
+    if (isNaN(parsed.getTime())) return '—';
+    return `${formatDistanceToNow(parsed)} ago`;
+  } catch {
+    return '—';
   }
 }
 
@@ -79,8 +92,14 @@ export default function ApplicationList() {
 
     try {
       const res = await api.applications.list(params);
-      setApps(res.data);
-      setPagination({ total: res.pagination.total, pages: res.pagination.pages });
+      setApps(Array.isArray(res?.data) ? res.data : []);
+      setPagination({
+        total: res?.pagination?.total ?? 0,
+        pages: res?.pagination?.pages ?? 1,
+      });
+    } catch (err) {
+      console.error('[ApplicationList] Failed to fetch applications:', err);
+      setApps([]);
     } finally {
       setLoading(false);
     }
@@ -252,7 +271,7 @@ export default function ApplicationList() {
                     <td>
                       <span className="status-badge">
                         <span className={`status-dot ${STATUS_DOT_CLASSES[app.status] || 'applied'}`} />
-                        <span style={{ textTransform: 'capitalize' }}>{app.status.replace('_', ' ')}</span>
+                        <span style={{ textTransform: 'capitalize' }}>{(app.status || 'applied').replace(/_/g, ' ')}</span>
                       </span>
                     </td>
                     <td>
@@ -266,7 +285,7 @@ export default function ApplicationList() {
                             </span>
                             <div className="text-caption font-mono" style={{ color: 'var(--text-muted)', marginTop: 2 }}>
                               {app.last_response_at
-                                ? `${app.last_response_source === 'portal' ? 'seen ' : ''}${format(parseISO(app.last_response_at), 'd MMM yyyy')} · after ${days(app.days_to_last_response)}`
+                                ? `${app.last_response_source === 'portal' ? 'seen ' : ''}${safeFormatDate(app.last_response_at)} · after ${days(app.days_to_last_response)}`
                                 : `waiting ${days(app.days_since_applied)}`}
                             </div>
                           </>
@@ -280,7 +299,7 @@ export default function ApplicationList() {
                             {(app.interview_note || 'Interview').slice(0, 60)}
                           </div>
                           <div className="text-caption font-mono" style={{ color: 'var(--text-muted)' }}>
-                            {format(parseISO(app.interview_at), 'd MMM yyyy')}
+                            {safeFormatDate(app.interview_at)}
                             {(app.interview_count ?? 0) > 1 && ` · ${app.interview_count} emails`}
                           </div>
                         </>
@@ -290,7 +309,7 @@ export default function ApplicationList() {
                     </td>
                     <td>
                       <div className="text-small font-mono" style={{ color: 'var(--text-secondary)' }}>
-                        {format(parseISO(app.applied_at), 'd MMM yyyy')}
+                        {safeFormatDate(app.applied_at)}
                       </div>
                       <div className="text-caption font-mono" style={{ color: 'var(--text-muted)' }}>
                         {app.days_since_applied != null ? `${days(app.days_since_applied)} ago` : formatAgo(app.applied_at)}

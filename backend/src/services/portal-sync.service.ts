@@ -211,10 +211,10 @@ export async function syncExtensionApplications(userId: string, payload: SyncPay
         await dbRun('UPDATE applications SET portal_url = ? WHERE id = ?', [extApp.portalUrl, match.id]);
       }
 
-      // Allow status update (including correcting an incorrect rejection when verified by req ID)
+      // Allow status update (including correcting an incorrect rejection when verified as active by req ID)
       const canUpdate = detectedStatus && detectedStatus !== match.status && (
         canTransitionStatus(match.status, detectedStatus) ||
-        (match.requisition_id && extApp.requisitionId === match.requisition_id && extApp.statusRaw.includes('submitted'))
+        (match.requisition_id && extApp.requisitionId === match.requisition_id && /(?:submitted|under consideration)/i.test(extApp.statusRaw))
       );
 
       if (canUpdate) {

@@ -159,7 +159,15 @@ function runDetection() {
   lastDetection = detectPortal();
 
   if (lastDetection.isPortal && lastDetection.applications.length > 0) {
-    chrome.runtime.sendMessage({ type: 'PORTAL_DETECTED', data: lastDetection });
+    try {
+      if (chrome.runtime?.id) {
+        chrome.runtime.sendMessage({ type: 'PORTAL_DETECTED', data: lastDetection }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    } catch {
+      // Extension context invalidated during reload
+    }
     injectOverlay(lastDetection);
   }
 }
@@ -169,12 +177,27 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'GET_DETECTION') {
     if (!lastDetection) runDetection();
     sendResponse(lastDetection);
-    return true;
+    return false;
   }
   if (msg.type === 'RE_DETECT') {
     runDetection();
     sendResponse(lastDetection);
-    return true;
+    return false;
+  }
+  if (msg.type === 'SYNC_RESULT') {
+    const btn = document.getElementById('jt-sync-btn');
+    if (btn) {
+      if (msg.data?.error) {
+        btn.textContent = 'Connect / Retry';
+        btn.style.background = '#ef4444';
+        btn.title = msg.data.error;
+      } else {
+        btn.textContent = `\u2713 ${msg.data?.updated ?? 0} updated`;
+        btn.style.background = '#10b981';
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 });
 
@@ -198,9 +221,7 @@ function injectOverlay(detection: PortalDetection) {
       font-size: 13px; display: flex; align-items: center; gap: 10px;
       cursor: pointer; transition: transform 0.2s, box-shadow 0.2s;
       max-width: 360px; border: 1px solid rgba(255,255,255,0.1);
-    " id="jt-overlay-pill"
-       onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 12px 40px rgba(0,0,0,0.4)'"
-       onmouseout="this.style.transform=''; this.style.boxShadow='0 8px 32px rgba(0,0,0,0.3)'">
+    " id="jt-overlay-pill">
       <div style="
         background: #3b82f6; border-radius: 8px; width: 32px; height: 32px;
         display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px;
@@ -227,6 +248,16 @@ function injectOverlay(detection: PortalDetection) {
 
   document.body.appendChild(container);
 
+  const pill = document.getElementById('jt-overlay-pill');
+  pill?.addEventListener('mouseenter', () => {
+    pill.style.transform = 'translateY(-2px)';
+    pill.style.boxShadow = '0 12px 40px rgba(0,0,0,0.4)';
+  });
+  pill?.addEventListener('mouseleave', () => {
+    pill.style.transform = '';
+    pill.style.boxShadow = '0 8px 32px rgba(0,0,0,0.3)';
+  });
+
   document.getElementById('jt-close-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     container.remove();
@@ -234,20 +265,24 @@ function injectOverlay(detection: PortalDetection) {
 
   document.getElementById('jt-sync-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    chrome.runtime.sendMessage({ type: 'SYNC_APPLICATIONS', data: detection });
     const btn = document.getElementById('jt-sync-btn');
     if (btn) {
       btn.textContent = 'Syncing\u2026';
       btn.style.background = '#6b7280';
     }
-  });
-
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type === 'SYNC_RESULT') {
-      const btn = document.getElementById('jt-sync-btn');
+    try {
+      chrome.runtime.sendMessage({ type: 'SYNC_APPLICATIONS', data: detection }, (res) => {
+        void chrome.runtime.lastError;
+        if (res?.error && btn) {
+          btn.textContent = 'Sync failed';
+          btn.style.background = '#ef4444';
+          btn.title = res.error;
+        }
+      });
+    } catch {
       if (btn) {
-        btn.textContent = `\u2713 ${msg.data.updated} updated`;
-        btn.style.background = '#10b981';
+        btn.textContent = 'Reload page';
+        btn.style.background = '#ef4444';
       }
     }
   });

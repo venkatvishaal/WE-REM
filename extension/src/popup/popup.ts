@@ -24,7 +24,20 @@ const state: PopupState = {
 
 // ── Communication helpers ───────────────────────────────────────
 function sendMsg(msg: any): Promise<any> {
-  return new Promise(resolve => chrome.runtime.sendMessage(msg, resolve));
+  return new Promise(resolve => {
+    try {
+      chrome.runtime.sendMessage(msg, (response) => {
+        const err = chrome.runtime.lastError;
+        if (err) {
+          resolve({ error: err.message });
+        } else {
+          resolve(response);
+        }
+      });
+    } catch (e: any) {
+      resolve({ error: e?.message || 'Extension communication error' });
+    }
+  });
 }
 
 async function loadConfig() {
@@ -51,7 +64,15 @@ async function loadDetection() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) return;
   try {
-    state.detection = await chrome.tabs.sendMessage(tab.id, { type: 'GET_DETECTION' });
+    state.detection = await new Promise<PortalDetection | null>((resolve) => {
+      chrome.tabs.sendMessage(tab.id!, { type: 'GET_DETECTION' }, (res) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+        } else {
+          resolve(res || null);
+        }
+      });
+    });
   } catch {
     state.detection = null;
   }
@@ -100,7 +121,12 @@ function renderMain(): string {
           <span class="status-dot ${state.connected ? 'connected' : 'disconnected'}"></span>
           ${state.connected ? 'Connected to Job Tracker' : 'Not connected'}
         </span>
-        ${!state.connected ? '<button class="btn btn-secondary" id="btn-retry" style="padding:4px 8px;font-size:11px">Retry</button>' : ''}
+        ${!state.connected ? `
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-primary" id="btn-auto-connect" style="padding:4px 10px;font-size:11px">Connect</button>
+            <button class="btn btn-secondary" id="btn-retry" style="padding:4px 8px;font-size:11px">Retry</button>
+          </div>
+        ` : ''}
       </div>
       ${state.error ? `<div style="color:#fca5a5;font-size:11px;margin-top:4px">${escapeHtml(state.error)}</div>` : ''}
     </div>
@@ -214,6 +240,26 @@ function bindMainEvents() {
     render();
   });
 
+  document.getElementById('btn-auto-connect')?.addEventListener('click', async () => {
+    state.error = 'Connecting to Job Tracker...';
+    render();
+    try {
+      const res = await sendMsg({ type: 'AUTO_CONNECT' });
+      if (res?.connected) {
+        state.connected = true;
+        state.error = null;
+      } else {
+        state.connected = false;
+        state.error = res?.error || 'Failed to connect. Ensure Job Tracker is running on localhost:3001.';
+      }
+    } catch (e: any) {
+      state.connected = false;
+      state.error = e?.message || 'Connection failed';
+    }
+    await loadConfig();
+    render();
+  });
+
   document.getElementById('btn-retry')?.addEventListener('click', async () => {
     await checkConnection();
     render();
@@ -221,7 +267,8 @@ function bindMainEvents() {
 
   document.getElementById('btn-open-tracker')?.addEventListener('click', (e) => {
     e.preventDefault();
-    chrome.tabs.create({ url: state.config.apiUrl });
+    const uiUrl = state.config.apiUrl ? state.config.apiUrl.replace(/:3001\b/, ':5173') : 'http://localhost:5173';
+    chrome.tabs.create({ url: uiUrl });
   });
 }
 

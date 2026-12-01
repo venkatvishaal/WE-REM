@@ -51,6 +51,14 @@ export const ATS_SENDER_PATTERNS: RegExp[] = [
   /hirepro\.in/i,
   /hackerrankforwork\.com/i,
   /zohorecruit\./i,
+  /kekamail\.com/i,
+];
+
+// Single-company recruiting/no-reply sender domains (kept separate from shared ATS platforms so domain still yields company name)
+export const DIRECT_EMPLOYER_RECRUITING_DOMAINS: RegExp[] = [
+  /amazon\.jobs/i,
+  /indiacampus\.accenture\.com/i,
+  /tatatechnologies\.com/i,
 ];
 
 // ── Subject Patterns → Event Type & Status Hint ──────────────
@@ -68,6 +76,7 @@ export const SUBJECT_PATTERNS: Array<{ pattern: RegExp; eventType: string; statu
   { pattern: /application acknowledgment/i,                               eventType: 'acknowledged',    statusHint: 'applied' },
   { pattern: /successfully submitted application/i,                       eventType: 'acknowledged',    statusHint: 'applied' },
   { pattern: /confirming your .{0,20}application/i,                       eventType: 'acknowledged',    statusHint: 'applied' },
+  { pattern: /keep track of your application/i,                            eventType: 'acknowledged',    statusHint: 'applied' },
 
   // Under review / Screening
   { pattern: /application.{0,20}under.{0,10}review/i,                     eventType: 'status_change',   statusHint: 'under_review' },
@@ -105,6 +114,11 @@ export const SUBJECT_PATTERNS: Array<{ pattern: RegExp; eventType: string; statu
   { pattern: /take.?home.{0,15}(test|assignment|project|challenge)/i,     eventType: 'assessment',      statusHint: 'assessment' },
   { pattern: /assessment completed/i,                                     eventType: 'assessment',      statusHint: 'assessment' },
   { pattern: /result of your assessment/i,                                eventType: 'assessment',      statusHint: 'assessment' },
+  { pattern: /invitation to .{0,50}(?:assessment|casestudy|case study)/i, eventType: 'assessment',      statusHint: 'assessment' },
+  { pattern: /invite to submit .{0,30}(?:casestudy|case study|assignment|test)/i, eventType: 'assessment', statusHint: 'assessment' },
+  { pattern: /assessment credential/i,                                    eventType: 'assessment',      statusHint: 'assessment' },
+  { pattern: /participation confirmation in assessments/i,                eventType: 'assessment',      statusHint: 'assessment' },
+  { pattern: /reminder to complete your .{0,25}assessment/i,              eventType: 'assessment',      statusHint: 'assessment' },
 
   // Offer
   { pattern: /offer.{0,25}(letter|extended|congratul|attached)/i,         eventType: 'offer',           statusHint: 'offer' },
@@ -319,6 +333,7 @@ export const JOB_TITLE_PATTERNS: RegExp[] = [
   /for the\s+([A-Za-z0-9\s\-_/&]+?)\s+(?:position|role|opening)/i,
 
   // Body patterns
+  /thank\s+you\s+for\s+your\s+interest\s+in\s+([^\n(]{3,90}?)\s*\(ID\s*:\s*\d+\)/i,
   /(?:role|job title|position):\s*([A-Za-z0-9\s,\-\/\.]{2,60})/i,
   /(?:position|role|opening)\s+of\s+([A-Za-z0-9\s\-_/&,\(\)]+?)(?:\s+posted|\s+at|\s+with|\s*\(req|\.|\n)/i,
   /(?:interest in|applying for|application for)\s+(?:the\s+)?([A-Za-z0-9\s\-_/&,#]+?)\s+(?:role|position|opening|opportunity)\s+(?:with|at|posted)/i,
@@ -328,6 +343,7 @@ export const JOB_TITLE_PATTERNS: RegExp[] = [
 // ── Requisition ID Extraction Patterns ─────────────────────────
 export const REQUISITION_ID_PATTERNS: RegExp[] = [
   /\b(?:req(?:uisition)?|job|position|reference)\s*(?:#|id|number|no\.?)\s*:?\s*([A-Z0-9\-_]*\d[A-Z0-9\-_]*)/i,
+  /\(ID\s*:\s*([A-Z0-9\-_]*\d[A-Z0-9\-_]*)\)/i,
   /\b(R-?\d{5,})\b/i,
   /\b(JR-?\d{4,})\b/i,
   /\b([A-Z]{2,5}-\d{4,})\b/,
@@ -458,6 +474,22 @@ const KNOWN_TENANTS: Record<string, string> = {
   ea: 'Electronic Arts',
   pgworkdaysystem: 'Procter & Gamble (P&G)',
   astreya: 'Astreya',
+  amazon: 'Amazon',
+  tatatechnologies: 'Tata Technologies',
+  myigetit: 'Tata Technologies',
+  ford: 'Ford',
+  ncr: 'NCR',
+  qualys: 'Qualys',
+  danfoss: 'Danfoss',
+  agoda: 'Agoda',
+  stripe: 'Stripe',
+  celonis: 'Celonis',
+  deepwatch: 'Deepwatch India',
+  cloudsek: 'CloudSEK',
+  harman: 'Harman',
+  wayfair: 'Wayfair',
+  canonical: 'Canonical',
+  secfix: 'Secfix',
 };
 
 export function knownTenant(tenant: string): string | undefined {
@@ -500,8 +532,8 @@ export function isJobApplicationRelated(subject: string, bodyText: string, sende
     return false;
   }
 
-  // Known ATS sender
-  if (isAtsSender(sender)) return true;
+  // Known ATS sender or direct employer recruiting domain
+  if (isAtsSender(sender) || DIRECT_EMPLOYER_RECRUITING_DOMAINS.some((p) => p.test(sender))) return true;
 
   // Known portal URL in email
   if (extractPortalInfo(`${subject} ${bodyText}`)) return true;
