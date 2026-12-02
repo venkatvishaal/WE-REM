@@ -1,0 +1,116 @@
+// Items 14-18 self-check: SQL tokenizer, BOOLEAN columns, fresh bootstrap (schema -> 0013 -> 0014), dialect guards, health probe
+import assert from 'assert';
+import type { AddressInfo } from 'net';
+import { initDb, closeDb, dbAll, dbGet, dbRun, dbExec, toPgParams, getDialect, checkpointIfPglite } from './database';
+
+process.env.NO_SERVER = '1';
+process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'selfcheck-session-secret-0123456789abcdef';
+process.env.TOKEN_ENCRYPTION_KEY = process.env.TOKEN_ENCRYPTION_KEY || 'selfcheck-token-key-0123456789';
+
+/* eslint-disable @typescript-eslint/no-var-requires */
+const app = require('../index').default;
+
+(async () => {
+  // 15 Tokenizer tests: literals, dollar quotes, comments, and mixed placeholder rejection
+  assert.strictEqual(
+    toPgParams(`SELECT * FROM applications WHERE notes = 'what? really?' AND company_name = ?`),
+    `SELECT * FROM applications WHERE notes = 'what? really?' AND company_name = $1`,
+    '15 single-quoted ? literal untouched',
+  );
+  assert.strictEqual(
+    toPgParams(`SELECT $$is this? safe?$$ AS s, ? AS x -- trailing ? comment\n/* block ? comment */`),
+    `SELECT $$is this? safe?$$ AS s, $1 AS x -- trailing ? comment\n/* block ? comment */`,
+    '15 dollar-quoted and comment ? untouched',
+  );
+  assert.strictEqual(
+    toPgParams(`SELECT * FROM applications WHERE jsonb_exists(to_jsonb(notes), 'k') AND user_id = ?`),
+    `SELECT * FROM applications WHERE jsonb_exists(to_jsonb(notes), 'k') AND user_id = $1`,
+    '15 jsonb_exists function form works with ? param',
+  );
+  assert.strictEqual(toPgParams(`SELECT /* a /* ? */ ? */ ?`), `SELECT /* a /* ? */ ? */ $1`, '15 nested block comments');
+  assert.strictEqual(toPgParams(String.raw`SELECT E'a\'?' , ?`), String.raw`SELECT E'a\'?' , $1`, "15 E'' backslash-escaped quote");
+  assert.strictEqual(toPgParams(String.raw`SELECT U&'d\0061t?' , ?`), String.raw`SELECT U&'d\0061t?' , $1`, "15 U&'' string (backslash is not an escape)");
+  assert.strictEqual(toPgParams(String.raw`SELECT U&'x?' UESCAPE '!' , ?`), String.raw`SELECT U&'x?' UESCAPE '!' , $1`, '15 U& with UESCAPE');
+  assert.strictEqual(toPgParams(String.raw`SELECT time'1\' , ?`), String.raw`SELECT time'1\' , $1`, "15 typed literal ending in e is not E''");
+  assert.throws(
+    () => toPgParams(`SELECT * FROM applications WHERE user_id = $1 AND status = ?`),
+    /mixes \? placeholders and \$n/i,
+    '15 forbids mixing ? and $n in one query',
+  );
+
+  // 17 Fresh bootstrap -> schema.sql -> 0013 -> 0014 -> verify migrations + BOOLEAN column types
+  await initDb(process.env.DATABASE_URL ? undefined : 'memory://');
+  const dialect = getDialect();
+  console.log(`[Bootstrap SelfCheck] Testing dialect=${dialect}`);
+
+  const migs = await dbAll<{ id: string }>('SELECT id FROM schema_migrations ORDER BY id ASC');
+  const migIds = migs.map((m: any) => m.id);
+  assert.ok(migIds.includes('0013_hardening_v2.sql'), '17 0013 migration applied');
+  assert.ok(migIds.includes('0014_booleans_and_hardening.sql'), '17 0014 migration applied');
+
+  // 16 Verify all flag columns are native boolean in catalog
+  const cols = await dbAll<{ table_name: string; column_name: string; data_type: string }>(
+    `SELECT table_name, column_name, data_type FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND (table_name, column_name) IN (
+         ('users', 'reconnect_reminded'),
+         ('applications', 'needs_review'),
+         ('applications', 'on_hold_flag'),
+         ('timeline_events', 'is_user_corrected'),
+         ('email_messages', 'parsed'),
+         ('email_messages', 'body_split'),
+         ('email_messages', 'body_damaged'),
+         ('email_messages', 'body_lost'),
+         ('notifications', 'read')
+       )`,
+  );
+  assert.strictEqual(cols.length, 9, `16 expected all 9 boolean columns in catalog, found ${cols.length}`);
+  for (const c of cols) {
+    assert.strictEqual(c.data_type, 'boolean', `16 ${c.table_name}.${c.column_name} must be boolean, got ${c.data_type}`);
+  }
+
+  // 17 Re-running every migration file must be a no-op (guards against schema.sql having already applied the change)
+  const snapshot = async () => JSON.stringify(await dbAll(
+    `SELECT table_name, column_name, data_type, column_default, is_nullable FROM information_schema.columns
+     WHERE table_schema = 'public' ORDER BY table_name, column_name`,
+  ));
+  const before = await snapshot();
+  const fs = await import('fs');
+  const path = await import('path');
+  const migDir = path.resolve(__dirname, 'migrations');
+  for (const f of fs.readdirSync(migDir).filter((n) => /^\d{4}_.+\.sql$/.test(n)).sort()) {
+    await dbExec(fs.readFileSync(path.join(migDir, f), 'utf-8'));
+  }
+  assert.strictEqual(await snapshot(), before, '17 second migration run changes no column');
+  assert.ok(migIds.includes('0015_mail_auth.sql'), '17 0015 migration applied');
+
+  // 15 Live DB query test for 'what? really?' + jsonb_exists
+  const qRes = await dbGet<{ txt: string; has_k: boolean }>(
+    `SELECT 'what? really?' AS txt, jsonb_exists('{"a": 1}'::jsonb, ?) AS has_k`,
+    ['a'],
+  );
+  assert.strictEqual(qRes?.txt, 'what? really?');
+  assert.strictEqual(qRes?.has_k, true);
+
+  // 18 Dialect guard helper safely logs no-op on Postgres, checkpoints on PGlite
+  await checkpointIfPglite();
+
+  // 17 Boot server and hit /api/health & verify 32 unauthenticated /api/agent/models-health -> 401
+  const server = app.listen(0);
+  try {
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const health = await fetch(`${base}/api/health`);
+    assert.strictEqual(health.status, 200, '17 fresh server boots cleanly and responds /api/health');
+    const unauthModels = await fetch(`${base}/api/agent/models-health`);
+    assert.strictEqual(unauthModels.status, 401, '32 /api/agent/models-health requires authentication');
+  } finally {
+    server.close();
+  }
+
+  await dbRun(`DELETE FROM users WHERE email = 'bootstrap-probe@example.com'`).catch(() => {});
+  await closeDb();
+  console.log('[Bootstrap SelfCheck] All database/boolean/tokenizer/dialect checks passed!');
+})().catch((err) => {
+  console.error('[Bootstrap SelfCheck] FAILED:', err);
+  process.exit(1);
+});

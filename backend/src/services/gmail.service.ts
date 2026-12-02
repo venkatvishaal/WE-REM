@@ -1,5 +1,5 @@
 import { google } from 'googleapis';
-import { encrypt, decrypt } from '../utils/crypto';
+import { activeKeyId, encrypt, decrypt } from '../utils/crypto';
 import { dbGet, dbRun } from '../db/database';
 
 export interface GmailTokens {
@@ -51,9 +51,10 @@ export async function exchangeCode(code: string): Promise<{ email: string; token
 
 // ── Token persistence (per user, encrypted in the users table) ──
 export async function saveTokens(userId: string, tokens: GmailTokens): Promise<void> {
+  const keyId = activeKeyId();
   await dbRun(
-    `UPDATE users SET gmail_tokens_enc = ?, gmail_connected_at = iso_now(), sync_status = 'idle', reconnect_reminded = 0 WHERE id = ?`,
-    [encrypt(JSON.stringify(tokens), encryptionKey()), userId],
+    `UPDATE users SET gmail_tokens_enc = ?, token_key_id = ?, gmail_connected_at = iso_now(), sync_status = 'idle', reconnect_reminded = FALSE WHERE id = ?`,
+    [encrypt(JSON.stringify(tokens), encryptionKey(), keyId), keyId, userId],
   );
 }
 
@@ -96,10 +97,16 @@ export interface RawGmailMessage {
   threadId: string;
   subject: string;
   sender: string;
+  /** Server-assigned Gmail internalDate ISO timestamp — authoritative comparison clock (§2.7). */
   receivedAt: string;
+  internalDate?: string;
+  /** Sender-controlled RFC Date header — display only, never used for status comparison (§2.7). */
+  headerDate?: string;
   bodyText: string;
   bodyHtml: string;
   labelIds: string[];
+  /** Authentication-Results values, topmost first (Gmail's own delivery-time verdict is the first one). */
+  authResults?: string[];
 }
 
 function decodeBase64(encoded: string): string {
@@ -332,15 +339,19 @@ export async function fetchNewMessages(
       const headers = msg.payload.headers || [];
       const { text, html } = extractParts(msg.payload);
 
+      const internalIso = new Date(Number(msg.internalDate)).toISOString();
       messages.push({
         id: msg.id!,
         threadId: msg.threadId!,
         subject: getHeader(headers, 'subject'),
         sender: getHeader(headers, 'from'),
-        receivedAt: new Date(Number(msg.internalDate)).toISOString(),
+        receivedAt: internalIso,
+        internalDate: internalIso,
+        headerDate: getHeader(headers, 'date') || undefined,
         bodyText: text,
         bodyHtml: html,
         labelIds: msg.labelIds || [],
+        authResults: headers.filter((h: { name?: string | null }) => h.name?.toLowerCase() === 'authentication-results').map((h: { value?: string | null }) => h.value || ''),
       });
     }
 
@@ -365,4 +376,36 @@ export async function fetchNewMessages(
   }
 
   return messages.map((m) => ({ ...m, _historyId: newHistoryId } as any));
+}
+
+/** Re-fetches specific messages by Gmail ID (e.g. for repairing body_damaged TOAST quarantine rows §4.10). */
+export async function fetchMessagesByIds(userId: string, ids: string[]): Promise<RawGmailMessage[]> {
+  if (!ids.length) return [];
+  const auth = await getAuthenticatedClient(userId);
+  const gmail = google.gmail({ version: 'v1', auth });
+  const out: RawGmailMessage[] = [];
+  for (const id of ids) {
+    try {
+      const msg = await getMessageWithRetry(gmail, id);
+      if (!msg?.payload) continue;
+      const headers = msg.payload.headers || [];
+      const { text, html } = extractParts(msg.payload);
+      const internalIso = new Date(Number(msg.internalDate)).toISOString();
+      out.push({
+        id: msg.id!,
+        threadId: msg.threadId!,
+        subject: getHeader(headers, 'subject'),
+        sender: getHeader(headers, 'from'),
+        receivedAt: internalIso,
+        internalDate: internalIso,
+        headerDate: getHeader(headers, 'date') || undefined,
+        bodyText: text,
+        bodyHtml: html,
+        labelIds: msg.labelIds || [],
+      });
+    } catch (err: any) {
+      console.warn(`[Gmail] Failed to refetch damaged message ${id}:`, err?.message || err);
+    }
+  }
+  return out;
 }

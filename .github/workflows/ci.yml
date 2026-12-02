@@ -2,46 +2,78 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
-# A newer push to the same branch cancels the older run
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
 jobs:
-  backend:
+  backend-postgres:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: job_tracker
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/job_tracker
+      DATABASE_SSL: 'false'
+      SESSION_SECRET: ci-session-secret-0123456789abcdef012345
+      TOKEN_ENCRYPTION_KEY: ci-token-encryption-key-01234567
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      # Parser + multi-user isolation self-checks (in-memory Postgres, no secrets, no network)
-      - run: npm test
-      - run: npm run build
+          node-version: '20'
+      - run: npm ci --prefix backend
+      - run: npm run build --prefix backend
+      - run: npm test --prefix backend
 
-  frontend:
+  backend-pglite:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run build
+          node-version: '20'
+      - run: npm ci --prefix backend
+      - run: npm run build --prefix backend
+      - run: npm run eval:offline --prefix backend
+      - run: npm test --prefix backend
+      - run: node backend/dist/db/pglite-lock.selfcheck.js
+      - run: npm ci --prefix frontend && npm run build --prefix frontend
+      - run: npm ci --prefix extension && npm run build --prefix extension
+      - run: backend/node_modules/.bin/tsc -p extension/tsconfig.json --noEmit
+
+  eval-live:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' || (github.event_name == 'pull_request')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: changed
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_live=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD^ HEAD | grep -E '^(backend/src/agent/|backend/src/services/gemini-classifier\.service\.ts|backend/src/config/models\.ts|backend/eval/)'; then
+            echo "run_live=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_live=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.changed.outputs.run_live == 'true'
+        with:
+          node-version: '20'
+      - name: Run live model stability eval
+        if: steps.changed.outputs.run_live == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: npm ci --prefix backend && npm run eval:live --prefix backend

@@ -11,7 +11,8 @@ const STAGES = [
   { key: 'interview', label: 'Interview', color: 'var(--status-interview)' },
   { key: 'offer', label: 'Offer', color: 'var(--status-offer)' },
   { key: 'rejected', label: 'Rejected', color: 'var(--status-rejected)' },
-  { key: 'inactive', label: 'Role closed', color: 'var(--text-muted)' },
+  { key: 'role_closed', label: 'Role closed', color: 'var(--text-muted)' },
+  { key: 'inactive', label: 'Inactive', color: 'var(--text-muted)' },
 ];
 
 export default function Pipeline({ byStatus, total }: PipelineProps) {

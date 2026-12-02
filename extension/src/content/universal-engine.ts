@@ -79,6 +79,30 @@ function isActionCellText(text: string): boolean {
   return false;
 }
 
+const ID_LINE = /^(?:job|req(?:uisition)?|ref(?:erence)?|posting|position)\s*(?:id|#|no\.?|number)\b|^#?\d{4,}$/i;
+
+/** A job title is a short label: not a sentence of page copy, an ID line, a date, a status or an action. */
+function isPlausibleTitle(t: string): boolean {
+  if (t.length < 3 || t.length > 120) return false;
+  if (t.split(/\s+/).length > 14 || /[.!?]$/.test(t)) return false; // "Keep track of all your job applications…"
+  if (ID_LINE.test(t) || INVALID_JOB_TITLES.test(t) || isActionCellText(t)) return false;
+  if (DATE_CELL_REGEX.test(t) || /^applied on\b/i.test(t)) return false;
+  if (STATUS_KEYWORDS.test(t) && t.split(/\s+/).length <= 3) return false; // bare status pill
+  return true;
+}
+
+/** Heading-like elements first, then the card's own text lines (portals that render titles in plain divs). */
+function pickCardTitle(card: Element, text: string): string | undefined {
+  const els = Array.from(card.querySelectorAll(
+    'h1, h2, h3, h4, h5, a[href*="job"], a[href*="position"], a[href*="application"], [class*="title"], [class*="position"], [class*="role"]',
+  ));
+  for (const el of els) {
+    const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (isPlausibleTitle(t)) return t;
+  }
+  return text.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).find(isPlausibleTitle);
+}
+
 function extractTitleFromCell(cell: Element, rawText: string): string {
   const link = cell.querySelector('a, h1, h2, h3, h4, h5, strong, [class*="title"]');
   const linkText = link ? cleanCellText(link) : '';
@@ -240,6 +264,12 @@ function extractFromTableRows(
     }
 
     const hasAnyDate = Boolean(appliedDate || updatedDate || movedForwardDate || interviewDate || rejectedDate);
+    // 8.4 Determine header mapping confidence so heuristic/unlabeled date guesses route to Review
+    const headerConfidence: 'exact' | 'inferred' | 'none' = !hasMappedColumns
+      ? 'none'
+      : (unlabeledDates.length > 0 || (hasAnyDate && Object.keys(headerMap.dateCols).length === 0))
+        ? 'inferred'
+        : 'exact';
     if (title && !INVALID_JOB_TITLES.test(title) && (status || hasAnyDate)) {
       results.push({
         jobTitle: title,
@@ -251,6 +281,7 @@ function extractFromTableRows(
         rejectedDate: rejectedDate || undefined,
         location: location || undefined,
         requisitionId: reqId || undefined,
+        headerConfidence,
       });
     }
   }
@@ -307,11 +338,8 @@ export function extractUniversalApplications(doc: Document): ExtractedApplicatio
           if (text.length < 15 || text.length > 700) continue;
           if (!STATUS_KEYWORDS.test(text)) continue;
 
-          const headingEl = card.querySelector(
-            'h1, h2, h3, h4, h5, a[href*="job"], a[href*="position"], a[href*="application"], [class*="title"], [class*="position"], [class*="role"]',
-          );
-          const title = headingEl?.textContent?.replace(/\s+/g, ' ').trim();
-          if (!title || title.length < 3 || INVALID_JOB_TITLES.test(title) || isActionCellText(title)) continue;
+          const title = pickCardTitle(card, text);
+          if (!title) continue;
 
           const statusEl = card.querySelector('[class*="status"], [class*="state"], [class*="stage"], [class*="badge"], [class*="pill"]');
           let statusRaw = statusEl?.textContent?.replace(/\s+/g, ' ').trim() || '';
@@ -323,11 +351,13 @@ export function extractUniversalApplications(doc: Document): ExtractedApplicatio
           if (statusRaw && !isActionCellText(statusRaw)) {
             const dates = extractDatesFromContainer(text, card);
             const reqMatch = text.match(/(?:Job|Req(?:uisition)?|Ref(?:erence)?)\s*(?:ID|#|:)?\s*[:#]?\s*([A-Z0-9\-]{3,20})/i);
+            const hasExplicitDate = Boolean(dates.appliedDate || dates.updatedDate || dates.movedForwardDate || dates.interviewDate || dates.rejectedDate);
             candidates.push({
               jobTitle: title,
               statusRaw,
               ...dates,
               requisitionId: reqMatch?.[1],
+              headerConfidence: hasExplicitDate ? 'inferred' : 'none',
             });
           }
         }
@@ -350,10 +380,11 @@ export function extractUniversalApplications(doc: Document): ExtractedApplicatio
       if (STATUS_KEYWORDS.test(line) && currentTitle && line.length <= 60) {
         const block = lines.slice(Math.max(0, i - 3), Math.min(lines.length, i + 4)).join('\n');
         const dates = extractDatesFromContainer(block);
-        pushUnique({ jobTitle: currentTitle, statusRaw: line, ...dates });
+        pushUnique({ jobTitle: currentTitle, statusRaw: line, ...dates, headerConfidence: 'none' });
         currentTitle = '';
       } else if (
-        /^[A-Z]/.test(line) &&
+        isPlausibleTitle(line) &&
+        /^[A-Z0-9]/.test(line) &&
         line.split(/\s+/).length >= 2 &&
         line.length >= 6 &&
         !STATUS_KEYWORDS.test(line) &&

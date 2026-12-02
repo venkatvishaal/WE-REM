@@ -8,8 +8,11 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "ts-node --transpile-only src/services/parser.selfcheck.ts && ts-node --transpile-only src/services/tenancy.selfcheck.ts && ts-node --transpile-only src/services/portal-sync.selfcheck.ts && ts-node --transpile-only src/services/email-agent.selfcheck.ts && ts-node --transpile-only src/services/evidence.selfcheck.ts",
-    "eval:agent": "ts-node --transpile-only src/agent/eval.ts"
+    "test": "ts-node --transpile-only src/db/postgres-bootstrap.selfcheck.ts && ts-node --transpile-only src/services/parser.selfcheck.ts && ts-node --transpile-only src/services/tenancy.selfcheck.ts && ts-node --transpile-only src/services/portal-sync.selfcheck.ts && ts-node --transpile-only src/services/email-agent.selfcheck.ts && ts-node --transpile-only src/services/evidence.selfcheck.ts && ts-node --transpile-only src/services/mail-auth.selfcheck.ts",
+    "eval": "ts-node --transpile-only src/agent/eval.ts --suite all",
+    "eval:offline": "ts-node --transpile-only src/agent/eval.ts --suite all",
+    "eval:live": "ts-node --transpile-only src/agent/eval.ts --live --runs 3 --suite all",
+    "eval:agent": "ts-node --transpile-only src/agent/eval.ts --live --runs 3"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.0",
@@ -19,6 +22,7 @@
     "express": "^4.18.3",
     "googleapis": "^140.0.1",
     "jsonwebtoken": "^9.0.3",
+    "mailauth": "^8.2.0",
     "pg": "^8.23.1",
     "playwright": "^1.65.1",
     "sql.js": "^1.12.0"

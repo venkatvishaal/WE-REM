@@ -65,7 +65,7 @@ const app = require('../index').default;
   assert.strictEqual((await call(A, 'GET', '/api/notifications')).json.data.length, 0);
   await call(A, 'PATCH', '/api/notifications/nb/read');
   await call(A, 'DELETE', '/api/notifications/nb');
-  assert.strictEqual((await dbAll(`SELECT read FROM notifications WHERE id = 'nb'`))[0]?.read, 0, "A can't touch B's notification");
+  assert.strictEqual(Boolean((await dbAll(`SELECT read FROM notifications WHERE id = 'nb'`))[0]?.read), false, "A can't touch B's notification");
   await call(A, 'PATCH', '/api/settings', { notify_telegram: 'true', not_allowed: 'x' });
   assert.strictEqual((await call(B, 'GET', '/api/settings')).json.notify_telegram, 'false', "A's settings don't leak to B");
 
@@ -75,7 +75,8 @@ const app = require('../index').default;
   assert.strictEqual(bNow.days_since_applied, 0);
 
   // Sync scheduler: only connected, due users; reconnect_needed users are skipped
-  const { nextUserToSync, storedBody } = require('./monitor.service');
+  const { nextUserToSync, storedBody, storedBodyParts } = require('./monitor.service');
+  const { BODY_HEAD_LIMIT, BODY_TAIL_LIMIT, TRUNCATED_SEAM } = require('./gemini-classifier.service');
   assert.strictEqual(await nextUserToSync(), undefined, 'no one has Gmail connected yet');
   await dbRun(`UPDATE users SET gmail_tokens_enc = 'x' WHERE id IN (?, ?)`, [A, B]);
   await dbRun(`UPDATE users SET last_synced_at = ? WHERE id = ?`, [new Date().toISOString(), A]);
@@ -83,8 +84,45 @@ const app = require('../index').default;
   await dbRun(`UPDATE users SET sync_status = 'reconnect_needed' WHERE id = ?`, [B]);
   assert.strictEqual(await nextUserToSync(), undefined, 'expired Gmail access is not retried');
   assert.strictEqual(await nextUserToSync(Date.now() + 16 * 60000), A, 'A is due again after 15 min');
-  assert.ok(storedBody('x'.repeat(9000), '').length === 4000, 'stored email text is capped at 4 KB');
+  const splitSample = storedBody('a'.repeat(4500) + 'b'.repeat(4500), '');
+  assert.ok(splitSample.includes('aaaa') && splitSample.includes('bbbb') && splitSample.includes('⟦TRUNCATED⟧') && splitSample.length <= BODY_HEAD_LIMIT + TRUNCATED_SEAM.length + BODY_TAIL_LIMIT, 'stored email preserves 2KB head + seam + 2KB tail split');
+  // 23 Redact BEFORE split: neither head nor tail contains email or phone literals
+  const piiParts = storedBodyParts('Reach me at jane.doe@corp.io or +1 (415) 555-0199 ' + 'z'.repeat(4500) + ' reply to bob@company.org or +91 9876543210', '');
+  const emailRe = /[\w.+-]+@[\w-]+\.[\w.]+/;
+  const phoneRe = /\+?\d[\d\s().-]{8,}\d/;
+  assert.ok(!emailRe.test(piiParts.head) && !phoneRe.test(piiParts.head), '23 head redacted before split');
+  assert.ok(!emailRe.test(piiParts.tail || '') && !phoneRe.test(piiParts.tail || ''), '23 tail redacted before split');
   assert.ok(storedBody('Thanks', '<a href="https://acme.wd1.myworkdayjobs.com/en-US/Ext/userHome">').endsWith('https://acme.wd1.myworkdayjobs.com/Ext/userHome'), 'portal link kept from HTML');
+
+  // Key_id encryption rotation (§11.4) + Extension pairing & device token revocation (§8.2-8.3)
+  const { encrypt, decrypt } = require('../utils/crypto');
+  process.env.TOKEN_ENCRYPTION_KEYS = `k1=${process.env.TOKEN_ENCRYPTION_KEY},k2=rotated-secret-key-0123456789abcdef`;
+  const c1 = encrypt('secret-v1', process.env.TOKEN_ENCRYPTION_KEY!, 'k1');
+  const c2 = encrypt('secret-v2', 'rotated-secret-key-0123456789abcdef', 'k2');
+  assert.strictEqual(decrypt(c1, process.env.TOKEN_ENCRYPTION_KEY!), 'secret-v1');
+  assert.strictEqual(decrypt(c2, process.env.TOKEN_ENCRYPTION_KEY!), 'secret-v2');
+
+  const pairCodeRes = (await call(B, 'POST', '/api/extension/pair-code', { label: 'Laptop Chrome' })).json;
+  assert.ok(pairCodeRes.code && /^[0-9A-HJKMNP-TV-Z]{8}$/.test(pairCodeRes.code), '29 Crockford Base32 8-char pairing code');
+  const pairFirst = await fetch(base + '/api/extension/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'TenancySelfCheck/1.0' },
+    body: JSON.stringify({ code: pairCodeRes.code, deviceId: 'dev-b-1', label: 'Laptop Chrome' }),
+  });
+  assert.strictEqual(pairFirst.status, 200);
+  const pairRes = (await pairFirst.json()) as any;
+  assert.ok(pairRes.token?.startsWith('jt_ext_'), 'pairing exchanges code without cookie');
+  // 29 Second redeem returns 409 Conflict
+  const pairSecond = await fetch(base + '/api/extension/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: pairCodeRes.code, deviceId: 'dev-b-2', label: 'Replay' }),
+  });
+  assert.strictEqual(pairSecond.status, 409, '29 second pairing code redeem returns 409');
+  const tokensB = (await call(B, 'GET', '/api/extension/tokens')).json;
+  assert.strictEqual(tokensB.length, 1);
+  // A cannot revoke B's extension token
+  assert.strictEqual((await call(A, 'DELETE', `/api/extension/tokens/${tokensB[0].id}`)).status, 404);
 
   // Telegram linking: a one-time code ties a chat to exactly one user
   const { handleTelegramUpdate } = require('./notification.service');
@@ -95,9 +133,9 @@ const app = require('../index').default;
   assert.deepStrictEqual(tg, { telegram_chat_id: '222', telegram_link_code: null }, 'code links once, then is cleared');
   assert.strictEqual((await call(B, 'GET', '/api/settings')).json.notify_telegram, 'true');
 
-  // Delete A's account -> every row of A gone, B intact, A's session dead
+  // Delete A's account -> every row of A gone across all user tables, B intact, A's session dead (§7/§11)
   assert.strictEqual((await call(A, 'DELETE', '/api/account')).status, 200);
-  for (const table of ['applications', 'email_messages', 'notifications', 'settings', 'sync_log']) {
+  for (const table of ['applications', 'email_messages', 'notifications', 'settings', 'sync_log', 'classification_feedback', 'review_items', 'extension_tokens', 'pairing_codes']) {
     assert.strictEqual((await dbAll(`SELECT 1 FROM ${table} WHERE user_id = ?`, [A])).length, 0, `${table} cleared for A`);
   }
   assert.strictEqual((await dbAll(`SELECT 1 FROM timeline_events WHERE application_id = ?`, [aApp.id])).length, 0);

@@ -2,8 +2,10 @@
 // Email rules, the Gemini agent, the browser extension and manual edits all send evidence here.
 import { dbAll, dbGet, dbRun, dbTx } from '../db/database';
 import { generateId } from '../utils/crypto';
+import { tierCap } from './mail-auth.service';
+import type { MailAuthTier } from './mail-auth.service';
 import {
-  EventType, Status, isEventType, toStatus, nextStatus, responseTypeOf,
+  EventType, Status, isEventType, toStatus, nextStatus, responseTypeOf, isTerminal, statusClass,
   EVENT_TO_STATUS, EVENT_KEY, SUBMISSION_EVENTS, PROGRESSION_EVENTS, STATUS_LABELS,
 } from '../domain/status';
 
@@ -40,6 +42,15 @@ export interface Evidence {
   recordOnly?: boolean;
   /** The user chose "create a new application" in the review queue: skip matching. */
   forceNew?: boolean;
+  /** Sticky on-hold attribute flag (PRD v2.0 §2.3). */
+  onHold?: boolean;
+  /** Second clock axis for email ordering & tiered ingest trust (§19, §21, §22). */
+  internalDateSource?: 'gmail' | 'imap' | 'ingest';
+  authTier?: MailAuthTier;
+  /** Batch callers sample drops themselves (max(1, ceil(5%)) per batch); true = queue this drop for audit. */
+  sampleDropForAudit?: boolean;
+  /** Suppress side-effect notifications during replay folds (§31). */
+  suppressNotifications?: boolean;
 }
 
 export type EvidenceResult = {
@@ -53,10 +64,28 @@ export type EvidenceResult = {
 
 export const AUTO_APPLY_CONFIDENCE = 0.9;
 export const REVIEW_CONFIDENCE = 0.65;
+export const REVIEW_QUEUE_CAP = Math.max(20, parseInt(process.env.REVIEW_QUEUE_CAP || '100', 10) || 100);
 export const GENERIC_TITLE = 'Position Applied';
 const ACK_MERGE_WINDOW_MS = 7 * 24 * 3600 * 1000;
 const REAPPLY_AFTER_MS = 30 * 24 * 3600 * 1000;
-const CLOSED: Status[] = ['rejected', 'withdrawn', 'inactive'];
+const CLOSED: Status[] = ['rejected', 'withdrawn', 'role_closed', 'inactive'];
+
+/** Explicit applied-date precedence ladder (PRD v2.0 §3.1). */
+export const APPLIED_SOURCE_PRECEDENCE: Record<string, number> = {
+  user: 100,
+  email_explicit: 80,
+  email_submitted: 60,
+  portal: 40,
+  email_ack: 20,
+  unknown: 0,
+};
+
+/** Authority rank of the email clock source when two timestamps collide within 60s (§19, §20). */
+export const ORDER_SOURCE_RANK: Record<'gmail' | 'imap' | 'ingest', number> = {
+  gmail: 100,
+  imap: 80,
+  ingest: 40,
+};
 
 // ── Matching helpers ───────────────────────────────────────────
 const normTitle = (s: string) => s.toLowerCase().replace(/\brole\b|\bposition\b/g, '').replace(/[^a-z0-9]/g, '');
@@ -73,12 +102,35 @@ export function titleSimilarity(a: string, b: string): number {
 const hostOf = (url?: string) => { try { return url ? new URL(url).host.toLowerCase() : ''; } catch { return ''; } };
 const isCandidateHome = (u?: string | null) => !!u && /\/userHome$|\/my-applications\//.test(u);
 
+/** Extracts registrable domain / ATS tenant slug (e.g. careers.acme.com -> acme.com; acme.wd1.myworkdayjobs.com -> acme). */
+export function registrableCompanyDomain(urlOrHost?: string | null, companyFallback?: string | null): string {
+  const h = (urlOrHost || '').includes('://') ? hostOf(urlOrHost || undefined) : (urlOrHost || '').toLowerCase();
+  if (h) {
+    if (/(myworkdayjobs|myworkday|greenhouse|lever|ashbyhq|smartrecruiters|icims|jobvite|bamboohr|workable)\.com$|\.io$|\.co$/i.test(h)) {
+      const sub = h.split('.')[0];
+      if (sub && !/^(boards|jobs|wd\d+|app|apply|careers)$/.test(sub)) return sub;
+    }
+    const labels = h.split('.').filter(Boolean);
+    if (labels.length >= 2) return labels.slice(-2).join('.');
+    return h;
+  }
+  const c = (companyFallback || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return c ? `${c}.company` : '';
+}
+
 type App = Record<string, any>;
 
 /**
  * Finds the application this evidence belongs to (PRD 8.1 order). `weak` = matched on company alone
  * while several applications are open at that company, so the user should confirm the link.
  */
+/** Two different requisition IDs are two different jobs, however similar the titles: veto before any scoring. */
+function reqConflict(a: App, ev: Evidence): boolean {
+  const x = String(a.requisition_id || '').trim().toLowerCase();
+  const y = String(ev.requisitionId || '').trim().toLowerCase();
+  return !!x && !!y && x !== y;
+}
+
 export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: App; weak: boolean }> {
   const one = (sql: string, params: any[]) => dbGet<App>(sql, params);
   if (ev.forceNew) return { weak: false };
@@ -97,9 +149,18 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
 
   if (ev.requisitionId) {
     const byReq = await dbAll<App>('SELECT * FROM applications WHERE user_id = ? AND requisition_id = ?', [userId, ev.requisitionId]);
-    const sameCompany = ev.company ? byReq.filter((a) => a.company_name.toLowerCase() === ev.company!.toLowerCase()) : byReq;
+    const sameCompany = ev.company
+      ? byReq.filter((a) => {
+          const c1 = String(a.company_name || '').toLowerCase();
+          const c2 = ev.company!.toLowerCase();
+          return c1 === c2 || c1.includes(c2) || c2.includes(c1);
+        })
+      : byReq;
     if (sameCompany.length) return { app: sameCompany[0], weak: false };
-    if (byReq.length === 1 && ev.source === 'portal') return { app: byReq[0], weak: false };
+    // 9.1 Join across email & portal when a unique non-trivial requisition_id matches
+    if (byReq.length === 1 && (ev.source === 'portal' || ev.requisitionId.length >= 5)) {
+      return { app: byReq[0], weak: false };
+    }
   }
 
   const hasTitle = !!ev.jobTitle && ev.jobTitle !== GENERIC_TITLE;
@@ -108,6 +169,7 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
   const host = hostOf(ev.portalUrl);
   if (ev.source === 'portal' && host && hasTitle) {
     const sameHost = (await dbAll<App>('SELECT * FROM applications WHERE user_id = ? AND portal_url LIKE ?', [userId, `%${host}%`]))
+      .filter((a) => !reqConflict(a, ev))
       .map((a) => ({ a, s: titleSimilarity(a.job_title, ev.jobTitle!) }))
       .filter((x) => x.s >= 0.75)
       .sort((x, y) => y.s - x.s);
@@ -115,13 +177,15 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
   }
 
   const apps = ev.company
-    ? await dbAll<App>('SELECT * FROM applications WHERE user_id = ? AND lower(company_name) = lower(?) ORDER BY last_activity_at DESC', [userId, ev.company])
+    ? (await dbAll<App>('SELECT * FROM applications WHERE user_id = ? AND lower(company_name) = lower(?) ORDER BY last_activity_at DESC', [userId, ev.company]))
+        .filter((a) => !reqConflict(a, ev))
     : [];
 
   if (!apps.length) {
     // Portal pages without a reliable company: one clearly matching title across all applications
     if (ev.source === 'portal' && hasTitle) {
       const all = (await dbAll<App>('SELECT * FROM applications WHERE user_id = ?', [userId]))
+        .filter((a) => !reqConflict(a, ev))
         .map((a) => ({ a, s: titleSimilarity(a.job_title, ev.jobTitle!) }))
         .filter((x) => x.s >= 0.85);
       if (all.length === 1) return { app: all[0].a, weak: false };
@@ -146,8 +210,7 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
 
     if (!isAck) {
       // A role-specific update also fills an open placeholder ("Position Applied") at the same company
-      const placeholder = apps.find((a) => !CLOSED.includes(a.status) && a.job_title === GENERIC_TITLE &&
-        !(ev.requisitionId && a.requisition_id && a.requisition_id !== ev.requisitionId));
+      const placeholder = apps.find((a) => !CLOSED.includes(a.status) && a.job_title === GENERIC_TITLE);
       if (placeholder) return { app: placeholder, weak: false };
     }
   }
@@ -155,8 +218,7 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
   if (isAck) {
     // Duplicate confirmation of an application from the last 7 days
     const dup = apps.find((a) => Math.abs(Date.parse(a.applied_at) - t) <= ACK_MERGE_WINDOW_MS &&
-      (!hasTitle || a.job_title === GENERIC_TITLE) &&
-      !(ev.requisitionId && a.requisition_id && a.requisition_id !== ev.requisitionId));
+      (!hasTitle || a.job_title === GENERIC_TITLE));
     return { app: dup, weak: false };
   }
 
@@ -176,9 +238,72 @@ export async function findMatch(userId: string, ev: Evidence): Promise<{ app?: A
 }
 
 // ── Review queue ───────────────────────────────────────────────
+/**
+ * 28 Two-signal cross-source merge check: requires >= 2 of:
+ * (1) matching requisition_id, (2) normalized exact title, (3) same registrable company domain.
+ */
+async function findCrossSourceMergeCandidate(
+  userId: string,
+  ev: Evidence,
+): Promise<{ app: App; signals: string[] } | undefined> {
+  const incomingIsPortal = ev.source === 'portal';
+  const rows = await dbAll<App>(
+    `SELECT * FROM applications WHERE user_id = ? AND status NOT IN ('unknown', 'discovered')`,
+    [userId],
+  );
+  const evReq = (ev.requisitionId || '').trim().toLowerCase();
+  const hasRealTitle = Boolean(ev.jobTitle && ev.jobTitle !== GENERIC_TITLE);
+  const evNormTitle = hasRealTitle ? normTitle(ev.jobTitle!) : '';
+  const evDom = registrableCompanyDomain(ev.portalUrl, ev.company);
+
+  for (const a of rows) {
+    const appIsPortal = a.status_source === 'portal' || a.portal_verification_mode === 'extension';
+    if (appIsPortal === incomingIsPortal) continue;
+    if (reqConflict(a, ev)) continue;
+
+    const signals: string[] = [];
+    if (evReq && a.requisition_id && String(a.requisition_id).trim().toLowerCase() === evReq) {
+      signals.push('requisition_id');
+    }
+    if (evNormTitle && a.job_title && a.job_title !== GENERIC_TITLE && normTitle(String(a.job_title)) === evNormTitle) {
+      signals.push('normalized_exact_title');
+    }
+    const appDom = registrableCompanyDomain(a.portal_url, a.company_name);
+    if (evDom && appDom && evDom === appDom) {
+      signals.push('registrable_domain');
+    }
+
+    if (signals.length >= 2) {
+      return { app: a, signals };
+    }
+  }
+  return undefined;
+}
+
 export async function queueReview(
   userId: string, ev: Evidence, kind: string, suggestedApplicationId?: string,
 ): Promise<string> {
+  const existingOpen = await dbGet<{ id: string }>(
+    `SELECT id FROM review_items WHERE user_id = ? AND source = ? AND source_id = ? AND status = 'open'`,
+    [userId, ev.source, ev.sourceId],
+  );
+  // 10.3 FIFO admission cap: evict oldest open items before admitting beyond cap
+  if (!existingOpen) {
+    const openRows = await dbAll<{ id: string }>(
+      `SELECT id FROM review_items WHERE user_id = ? AND status = 'open' ORDER BY created_at ASC`,
+      [userId],
+    );
+    const excess = openRows.length - REVIEW_QUEUE_CAP + 1;
+    if (excess > 0) {
+      const evictIds = openRows.slice(0, excess).map((r) => r.id);
+      const ph = evictIds.map(() => '?').join(', ');
+      await dbRun(
+        `UPDATE review_items SET status = 'resolved', resolution = 'fifo_evicted', resolved_at = ? WHERE user_id = ? AND id IN (${ph})`,
+        [new Date().toISOString(), userId, ...evictIds],
+      );
+    }
+  }
+
   const id = generateId();
   await dbRun(
     `INSERT INTO review_items (id, user_id, source, source_id, kind, payload_json, suggested_application_id)
@@ -220,9 +345,42 @@ export async function applyEvidence(userId: string, input: Evidence): Promise<Ev
     );
     if (seen && ev.event !== 'USER_CORRECTION') return { result: 'duplicate', applicationId: seen.application_id, statusChanged: false };
 
-    // 2. Confidence policy (model / fuzzy evidence only)
+    // 22 Tiered trust by source: forwarded ingest gets confidence capped and terminal verdicts always go to Review
+    if (ev.internalDateSource === 'ingest' && ev.event !== 'USER_CORRECTION') {
+      const cap = tierCap(ev.authTier);
+      ev.confidence = Math.min(ev.confidence ?? cap, cap);
+      const proposedCheck = EVENT_TO_STATUS[ev.event];
+      if (proposedCheck && isTerminal(proposedCheck)) {
+        const { app } = await findMatch(userId, ev);
+        return {
+          result: 'review_required',
+          applicationId: app?.id,
+          statusChanged: false,
+          reviewId: await queueReview(
+            userId,
+            { ...ev, reason: ev.reason || `Forwarded ingest (${ev.authTier || 'lowest'}) terminal verdict requires review` },
+            'ingest_untrusted_terminal',
+            app?.id,
+          ),
+        };
+      }
+    }
+
+    // 2. Confidence policy (model / fuzzy evidence only) + 5% low-confidence drop sampling (§6)
     if (ev.confidence !== undefined) {
-      if (ev.confidence < REVIEW_CONFIDENCE) return none;
+      if (ev.confidence < REVIEW_CONFIDENCE) {
+        // Single-evidence callers (portal, ingest) have no batch, so they keep the 5% random sample.
+        if (ev.sampleDropForAudit === true || (ev.sampleDropForAudit === undefined && Math.random() < 0.05)) {
+          const { app } = await findMatch(userId, ev);
+          await queueReview(
+            userId,
+            { ...ev, reason: 'low_confidence_sample', sourceId: `${ev.sourceId}#drop` },
+            'low_confidence_sample',
+            app?.id,
+          );
+        }
+        return none;
+      }
       if (ev.confidence < AUTO_APPLY_CONFIDENCE) {
         const { app } = await findMatch(userId, ev);
         return { result: 'review_required', applicationId: app?.id, statusChanged: false, reviewId: await queueReview(userId, ev, 'uncertain', app?.id) };
@@ -242,23 +400,71 @@ export async function applyEvidence(userId: string, input: Evidence): Promise<Ev
 
     if (!app) {
       // Reminders / discovery never create an application; a missing company can't either
-      if (ev.event === 'APPLICATION_STARTED' || ev.event === 'JOB_DISCOVERED' || !proposed) return none;
+      if (ev.event === 'APPLICATION_STARTED' || ev.event === 'JOB_DISCOVERED' || (!proposed && ev.event !== 'PROCESS_ON_HOLD')) return none;
       if (!ev.company) {
         return { result: 'review_required', statusChanged: false, reviewId: await queueReview(userId, ev, 'no_company') };
       }
-      return createFromEvidence(userId, ev, proposed);
+      // 28 Check for two-signal cross-source merge candidate before creating duplicate
+      const mergeMatch = await findCrossSourceMergeCandidate(userId, ev);
+      const created = await createFromEvidence(userId, ev, proposed || 'under_review');
+      if (mergeMatch && created.applicationId) {
+        created.reviewId = await queueReview(
+          userId,
+          {
+            ...ev,
+            sourceId: `${ev.sourceId}#merge:${created.applicationId}`,
+            applicationId: created.applicationId,
+            reason: `Matched 2+ signals [${mergeMatch.signals.join(', ')}] with existing "${mergeMatch.app.company_name} — ${mergeMatch.app.job_title}" (${mergeMatch.app.status})`,
+          },
+          'merge_proposal',
+          mergeMatch.app.id,
+        );
+      }
+      return created;
+    }
+
+    // 30 Resurrection proposal: forward event on terminal app with matching req_id & occurredAt > terminal status_at
+    const currentAppStatus = toStatus(app.status) || 'unknown';
+    if (
+      ev.event !== 'USER_CORRECTION' &&
+      isTerminal(currentAppStatus) &&
+      proposed &&
+      statusClass(proposed) === 'forward' &&
+      ev.requisitionId &&
+      app.requisition_id &&
+      String(app.requisition_id).trim().toLowerCase() === ev.requisitionId.trim().toLowerCase() &&
+      Date.parse(ev.occurredAt) > Date.parse(app.status_at || '')
+    ) {
+      const reviewId = await queueReview(
+        userId,
+        {
+          ...ev,
+          applicationId: app.id,
+          sourceId: `${ev.sourceId}#resurrect`,
+          terminalAt: app.status_at,
+          terminalStatus: currentAppStatus,
+          forwardAt: ev.occurredAt,
+          reason: `Forward update (${proposed}) at ${ev.occurredAt} arrived after terminal "${currentAppStatus}" (${app.status_at}); confirming would undo "${currentAppStatus}".`,
+        } as Evidence,
+        'resurrection',
+        app.id,
+      );
+      return { result: 'review_required', applicationId: app.id, previousStatus: currentAppStatus, newStatus: currentAppStatus, statusChanged: false, reviewId };
     }
 
     const result = await updateFromEvidence(userId, app, ev, proposed);
     if (weak) {
       result.reviewId = await queueReview(userId, { ...ev, sourceId: `${ev.sourceId}#link` }, 'weak_match', app.id);
-      await dbRun('UPDATE applications SET needs_review = 1 WHERE id = ?', [app.id]);
+      await dbRun('UPDATE applications SET needs_review = TRUE WHERE id = ? AND user_id = ?', [app.id, userId]);
     }
     return result;
   });
 }
 
-function appliedSource(ev: Evidence): { at: string; source: string; precision: string } {
+export function appliedSource(ev: Evidence): { at: string; source: string; precision: string } {
+  if (ev.event === 'USER_CORRECTION' && ev.appliedAt) {
+    return { at: ev.appliedAt, source: 'user', precision: 'date' };
+  }
   if (ev.appliedAt) return { at: ev.appliedAt, source: ev.source === 'portal' ? 'portal' : 'email_explicit', precision: 'date' };
   if (SUBMISSION_EVENTS.has(ev.event)) {
     return {
@@ -271,21 +477,39 @@ function appliedSource(ev: Evidence): { at: string; source: string; precision: s
   return { at: ev.occurredAt, source: 'unknown', precision: 'unknown' };
 }
 
+export function shouldReplaceAppliedAt(
+  oldAt: string | null | undefined,
+  oldSource: string | null | undefined,
+  oldPrecision: string | null | undefined,
+  newAt: string,
+  newSource: string,
+): boolean {
+  const newTier = APPLIED_SOURCE_PRECEDENCE[newSource] ?? 0;
+  if (newTier <= 0) return false;
+  const effectiveOldSource = !oldAt || oldPrecision === 'unknown' ? 'unknown' : (oldSource || 'unknown');
+  const oldTier = APPLIED_SOURCE_PRECEDENCE[effectiveOldSource] ?? 0;
+  if (newTier > oldTier) return true;
+  if (newTier === oldTier) return newAt < String(oldAt);
+  return false;
+}
+
 async function createFromEvidence(userId: string, ev: Evidence, status: Status): Promise<EvidenceResult> {
   const id = generateId();
   const now = new Date().toISOString();
   const applied = appliedSource(ev);
   const response = responseTypeOf(status);
+  const onHoldFlag = Boolean(ev.event === 'PROCESS_ON_HOLD' || ev.onHold);
+  const onHoldAt = onHoldFlag ? ev.occurredAt : null;
   await dbRun(
     `INSERT INTO applications
       (id, user_id, company_name, job_title, requisition_id, portal_url, portal_tenant, location, status, status_source, status_at,
-       applied_at, applied_at_source, applied_at_precision, last_activity_at, moved_forward_at,
+       on_hold_flag, on_hold_at, applied_at, applied_at_source, applied_at_precision, last_activity_at, moved_forward_at,
        first_response_at, last_response_type, last_response_at, portal_verification_mode, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id, userId, ev.company, ev.jobTitle || GENERIC_TITLE, ev.requisitionId || null, ev.portalUrl || null, ev.portalTenant || null,
       ev.location || null, status, ev.source, ev.occurredAt,
-      applied.at, applied.source, applied.precision, ev.occurredAt,
+      onHoldFlag, onHoldAt, applied.at, applied.source, applied.precision, ev.occurredAt,
       PROGRESSION_EVENTS.has(ev.event) ? ev.occurredAt : null,
       response ? ev.occurredAt : null, response || null, response ? ev.occurredAt : null,
       ev.source === 'portal' ? 'extension' : 'email_only', now, now,
@@ -298,7 +522,27 @@ async function createFromEvidence(userId: string, ev: Evidence, status: Status):
 async function updateFromEvidence(userId: string, app: App, ev: Evidence, proposed: Status | null): Promise<EvidenceResult> {
   const now = new Date().toISOString();
   const current = toStatus(app.status) || 'unknown';
-  const next = nextStatus(current, proposed, { eventAt: ev.occurredAt, statusAt: app.status_at || app.last_activity_at, isUser: ev.event === 'USER_CORRECTION' });
+  let next = nextStatus(current, proposed, { eventAt: ev.occurredAt, statusAt: app.status_at || app.last_activity_at, isUser: ev.event === 'USER_CORRECTION' });
+
+  // 19 / 20 Clock source authority & cross-source window tie-breaker (60s)
+  let crossSourceFallback = false;
+  if (ev.internalDateSource && ev.event !== 'USER_CORRECTION') {
+    const lastEv = await dbGet<{ metadata: string | null }>(
+      `SELECT metadata FROM timeline_events WHERE application_id = ? ORDER BY occurred_at DESC LIMIT 1`,
+      [app.id],
+    );
+    let prevClock: 'gmail' | 'imap' | 'ingest' | undefined;
+    try { prevClock = JSON.parse(lastEv?.metadata || '{}').internalDateSource; } catch { /* ignore */ }
+    if (prevClock && prevClock !== ev.internalDateSource) {
+      crossSourceFallback = true;
+      const diffMs = Math.abs(Date.parse(ev.occurredAt) - Date.parse(app.status_at || app.last_activity_at || ev.occurredAt));
+      if (diffMs <= 60_000 && ORDER_SOURCE_RANK[ev.internalDateSource] < ORDER_SOURCE_RANK[prevClock]) {
+        // Lower-ranked clock source arriving within 60s never overrides higher-ranked source
+        next = current;
+      }
+    }
+  }
+
   const changed = next !== current;
   const sets: string[] = ['last_activity_at = GREATEST(last_activity_at, ?)', 'updated_at = ?'];
   const params: any[] = [ev.occurredAt, now];
@@ -308,10 +552,37 @@ async function updateFromEvidence(userId: string, app: App, ev: Evidence, propos
     params.push(next, ev.source, ev.occurredAt);
   }
 
-  // applied_at only from submission evidence or an explicit date; only ever earlier, or replacing an unknown one
+  // 2.3 Sticky on_hold side-state: never overwrites underlying forward status; clears on resume/advance/terminal
+  if (ev.event === 'PROCESS_ON_HOLD') {
+    if (!isTerminal(current)) {
+      sets.push('on_hold_flag = TRUE', 'on_hold_at = ?');
+      params.push(ev.occurredAt);
+    }
+  } else if (ev.event === 'USER_CORRECTION') {
+    if (ev.onHold !== undefined) {
+      sets.push('on_hold_flag = ?', 'on_hold_at = ?');
+      params.push(Boolean(ev.onHold), ev.onHold ? ev.occurredAt : null);
+    } else if (app.on_hold_flag) {
+      sets.push('on_hold_flag = FALSE');
+    }
+  } else if (
+    app.on_hold_flag &&
+    (changed || PROGRESSION_EVENTS.has(ev.event) || isTerminal(next) || ev.event === 'OFFER_RECEIVED' || ev.event === 'OFFER_ACCEPTED')
+  ) {
+    sets.push('on_hold_flag = FALSE');
+  }
+
+  // 3.1-3.3 Precedence-ladder applied_at updates + timeline_events mutation audit
+  let appliedMutation: { oldAt: string | null; oldSource: string | null; newAt: string; newSource: string } | null = null;
   if (SUBMISSION_EVENTS.has(ev.event) || ev.appliedAt) {
     const applied = appliedSource(ev);
-    if (app.applied_at_precision === 'unknown' || !app.applied_at || applied.at < app.applied_at) {
+    if (shouldReplaceAppliedAt(app.applied_at, app.applied_at_source, app.applied_at_precision, applied.at, applied.source)) {
+      appliedMutation = {
+        oldAt: app.applied_at || null,
+        oldSource: app.applied_at_source || null,
+        newAt: applied.at,
+        newSource: applied.source,
+      };
       sets.push('applied_at = ?', 'applied_at_source = ?', 'applied_at_precision = ?');
       params.push(applied.at, applied.source, applied.precision);
     }
@@ -339,14 +610,47 @@ async function updateFromEvidence(userId: string, app: App, ev: Evidence, propos
     sets.push('portal_url = ?', 'portal_tenant = COALESCE(?, portal_tenant)');
     params.push(ev.portalUrl, ev.portalTenant || null);
   }
-  if (ev.event === 'USER_CORRECTION') sets.push('needs_review = 0');
+  if (ev.event === 'USER_CORRECTION') sets.push('needs_review = FALSE');
 
   await dbRun(`UPDATE applications SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, [...params, app.id, userId]);
-  await insertEvent(app.id, ev, current, changed ? next : current);
+  await insertEvent(app.id, ev, current, changed ? next : current, crossSourceFallback);
+
+  if (appliedMutation) {
+    await dbRun(
+      `INSERT INTO timeline_events
+        (id, application_id, event_type, canonical_event, source, source_id, title, description, metadata,
+         previous_status, new_status, evidence_excerpt, confidence, reason, model_version, is_user_corrected, occurred_at)
+       VALUES (?, ?, 'applied_date_changed', 'APPLIED_DATE_UPDATED', ?, ?, 'Applied date updated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT DO NOTHING`,
+      [
+        generateId(),
+        app.id,
+        ev.source,
+        `${ev.sourceId}#applied_at`,
+        `${appliedMutation.oldSource || 'unknown'} (${appliedMutation.oldAt || 'none'}) -> ${appliedMutation.newSource} (${appliedMutation.newAt})`,
+        JSON.stringify(appliedMutation),
+        current,
+        changed ? next : current,
+        `Applied date updated from ${appliedMutation.oldAt || 'unknown'} (${appliedMutation.oldSource || 'unknown'}) to ${appliedMutation.newAt} (${appliedMutation.newSource})`,
+        ev.confidence ?? null,
+        `Precedence ladder (${appliedMutation.oldSource || 'unknown'} -> ${appliedMutation.newSource})`,
+        ev.modelVersion || null,
+        Boolean(ev.source === 'user'),
+        ev.occurredAt,
+      ],
+    );
+  }
+
   return { result: changed ? 'updated' : 'recorded', applicationId: app.id, previousStatus: current, newStatus: next, statusChanged: changed };
 }
 
-async function insertEvent(applicationId: string, ev: Evidence, previous: Status | null, next: Status | null): Promise<void> {
+async function insertEvent(
+  applicationId: string,
+  ev: Evidence,
+  previous: Status | null,
+  next: Status | null,
+  crossSourceFallback = false,
+): Promise<void> {
   const label = ev.event === 'USER_CORRECTION' ? `Status set to ${STATUS_LABELS[next || 'unknown']}` : ev.event.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
   await dbRun(
     `INSERT INTO timeline_events
@@ -357,9 +661,17 @@ async function insertEvent(applicationId: string, ev: Evidence, previous: Status
     [
       generateId(), applicationId, ev.event === 'USER_CORRECTION' ? 'status_change' : EVENT_KEY[ev.event], ev.event, ev.source, ev.sourceId,
       label, ev.subject || ev.rawStatus || ev.reason || null,
-      JSON.stringify({ raw_email_id: ev.source === 'email' || ev.source === 'agent' ? ev.sourceId : undefined, status_to: next, raw_status: ev.rawStatus }),
+      JSON.stringify({
+        raw_email_id: ev.source === 'email' || ev.source === 'agent' ? ev.sourceId : undefined,
+        status_to: next,
+        raw_status: ev.rawStatus,
+        applied_at: ev.appliedAt || undefined,
+        internalDateSource: ev.internalDateSource,
+        authTier: ev.authTier,
+        crossSourceFallback: crossSourceFallback || undefined,
+      }),
       previous, next, ev.evidence?.slice(0, 300) || null, ev.confidence ?? null, ev.reason?.slice(0, 300) || null,
-      ev.modelVersion || null, ev.source === 'user' ? 1 : 0, ev.occurredAt,
+      ev.modelVersion || null, Boolean(ev.source === 'user'), ev.occurredAt,
     ],
   );
 }
@@ -370,5 +682,144 @@ export async function recordFeedback(userId: string, f: { source: string; source
     `INSERT INTO classification_feedback (id, user_id, source, source_id, text_excerpt, predicted_event, actual_event, actual_status)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [generateId(), userId, f.source, f.sourceId || null, f.text.slice(0, 400), f.predicted || null, f.actualEvent || null, f.actualStatus || null],
+  );
+}
+
+/**
+ * 31 Pure replay fold over remaining timeline_events sorted chronologically by occurred_at.
+ * Re-derives status, applied_at precedence ladder, sticky on_hold_flag, and response timestamps
+ * identically to a clean forward ingest, while guaranteeing suppressNotifications=true.
+ */
+export async function replayApplicationFromTimeline(
+  appId: string,
+  userId: string,
+  opts: { suppressNotifications?: boolean } = { suppressNotifications: true },
+): Promise<void> {
+  void opts.suppressNotifications; // pure fold never dispatches notifications
+  const app = await dbGet<App>('SELECT * FROM applications WHERE id = ? AND user_id = ?', [appId, userId]);
+  if (!app) return;
+
+  const events = await dbAll<any>(
+    `SELECT * FROM timeline_events WHERE application_id = ? ORDER BY occurred_at ASC, id ASC`,
+    [appId],
+  );
+
+  let status: Status = 'discovered';
+  let statusAt: string = app.created_at;
+  let statusSource: string = app.status_source || 'system';
+  let onHoldFlag = false;
+  let onHoldAt: string | null = null;
+  let appliedAt: string | null = null;
+  let appliedSourceStr: string = 'unknown';
+  let appliedPrecision: string = 'unknown';
+  let movedForwardAt: string | null = null;
+  let firstResponseAt: string | null = null;
+  let lastResponseType: string | null = null;
+  let lastResponseAt: string | null = null;
+  let lastActivityAt: string = events[0]?.occurred_at || app.created_at;
+  let initialized = false;
+
+  for (const row of events) {
+    if (row.canonical_event === 'APPLIED_DATE_UPDATED') continue;
+    if (!isEventType(row.canonical_event)) continue;
+    const evType: EventType = row.canonical_event;
+
+    let meta: any = {};
+    try { meta = JSON.parse(row.metadata || '{}'); } catch { /* ignore */ }
+    const isUser = evType === 'USER_CORRECTION' || Boolean(row.is_user_corrected);
+    const proposed = isUser ? (toStatus(row.new_status) || toStatus(meta.status_to) || null) : EVENT_TO_STATUS[evType];
+
+    if (!initialized) {
+      initialized = true;
+      const initStatus: Status = proposed || (evType === 'PROCESS_ON_HOLD' ? 'under_review' : status);
+      status = initStatus;
+      statusAt = row.occurred_at;
+      statusSource = row.source || statusSource;
+      lastActivityAt = row.occurred_at;
+      onHoldFlag = evType === 'PROCESS_ON_HOLD';
+      onHoldAt = onHoldFlag ? row.occurred_at : null;
+      const cand = appliedSource({
+        source: row.source || 'email',
+        sourceId: row.source_id || row.id,
+        event: evType,
+        occurredAt: row.occurred_at,
+        appliedAt: meta.applied_at,
+      });
+      appliedAt = cand.at;
+      appliedSourceStr = cand.source;
+      appliedPrecision = cand.precision;
+      const resp = responseTypeOf(status);
+      if (resp && evType !== 'USER_CORRECTION') {
+        firstResponseAt = row.occurred_at;
+        lastResponseType = resp;
+        lastResponseAt = row.occurred_at;
+      }
+      if (PROGRESSION_EVENTS.has(evType)) {
+        movedForwardAt = row.occurred_at;
+      }
+      continue;
+    }
+
+    if (row.occurred_at > lastActivityAt) lastActivityAt = row.occurred_at;
+
+    const next = nextStatus(status, proposed, { eventAt: row.occurred_at, statusAt, isUser });
+    const changed = next !== status;
+    if (changed) {
+      status = next;
+      statusAt = row.occurred_at;
+      statusSource = row.source || statusSource;
+    }
+
+    if (evType === 'PROCESS_ON_HOLD' && !isTerminal(status)) {
+      onHoldFlag = true;
+      onHoldAt = row.occurred_at;
+    } else if (isUser) {
+      onHoldFlag = false;
+    } else if (changed || PROGRESSION_EVENTS.has(evType) || isTerminal(status) || evType === 'OFFER_RECEIVED' || evType === 'OFFER_ACCEPTED') {
+      onHoldFlag = false;
+    }
+
+    if (SUBMISSION_EVENTS.has(evType) || meta.applied_at) {
+      const cand = appliedSource({
+        source: row.source || 'email',
+        sourceId: row.source_id || row.id,
+        event: evType,
+        occurredAt: row.occurred_at,
+        appliedAt: meta.applied_at,
+      });
+      if (shouldReplaceAppliedAt(appliedAt, appliedSourceStr, appliedPrecision, cand.at, cand.source)) {
+        appliedAt = cand.at;
+        appliedSourceStr = cand.source;
+        appliedPrecision = cand.precision;
+      }
+    }
+
+    if (PROGRESSION_EVENTS.has(evType)) {
+      movedForwardAt = !movedForwardAt || row.occurred_at < movedForwardAt ? row.occurred_at : movedForwardAt;
+    }
+
+    const resp = responseTypeOf(proposed);
+    if (resp && !isUser) {
+      if (!firstResponseAt || row.occurred_at < firstResponseAt) firstResponseAt = row.occurred_at;
+      if (!lastResponseAt || row.occurred_at >= lastResponseAt) {
+        lastResponseAt = row.occurred_at;
+        lastResponseType = resp;
+      }
+    }
+  }
+
+  await dbRun(
+    `UPDATE applications SET status = ?, status_at = ?, status_source = ?, on_hold_flag = ?, on_hold_at = ?,
+       applied_at = COALESCE(?, applied_at), applied_at_source = ?, applied_at_precision = ?,
+       moved_forward_at = ?, first_response_at = ?, last_response_type = ?, last_response_at = ?,
+       last_activity_at = ?, updated_at = ?
+     WHERE id = ? AND user_id = ?`,
+    [
+      status, statusAt, statusSource, onHoldFlag, onHoldAt,
+      appliedAt, appliedSourceStr, appliedPrecision,
+      movedForwardAt, firstResponseAt, lastResponseType, lastResponseAt,
+      lastActivityAt, new Date().toISOString(),
+      appId, userId,
+    ],
   );
 }

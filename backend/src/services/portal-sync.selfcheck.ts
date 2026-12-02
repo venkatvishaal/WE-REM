@@ -22,12 +22,12 @@ const testCases: Array<[string, string | undefined]> = [
   ['Unsuccessful candidate', 'rejected'],
   ['Not moving forward', 'rejected'],
 
-  // The role closed: inactive, not a rejection (PRD 4.1)
-  ['Position has been filled', 'inactive'],
-  ['Requisition closed', 'inactive'],
-  ['Job closed', 'inactive'],
-  ['Posting closed', 'inactive'],
-  ['Archived', 'inactive'],
+  // The role closed: role_closed, not rejected or went-cold inactive (PRD v2.0 §2.6)
+  ['Position has been filled', 'role_closed'],
+  ['Requisition closed', 'role_closed'],
+  ['Job closed', 'role_closed'],
+  ['Posting closed', 'role_closed'],
+  ['Archived', 'role_closed'],
 
   // Plain statuses
   ['Under review', 'under_review'],

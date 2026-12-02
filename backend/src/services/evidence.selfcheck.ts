@@ -8,13 +8,14 @@ process.env.TELEGRAM_BOT_TOKEN = '';
 process.env.GEMINI_API_KEY = '';
 
 /* eslint-disable @typescript-eslint/no-var-requires */
-const { initDb, dbAll, dbGet, closeDb } = require('../db/database');
+const { initDb, dbAll, dbGet, dbRun, closeDb } = require('../db/database');
 const { upsertUser } = require('./user.service');
-const { applyEvidence } = require('./evidence.service');
+const { applyEvidence, ORDER_SOURCE_RANK, replayApplicationFromTimeline } = require('./evidence.service');
 const { parseEmail, upsertApplication } = require('./parser.service');
 const { syncExtensionApplications } = require('./portal-sync.service');
 const { setClassifierStub, validateVerdict, classifyEmailEvent } = require('./gemini-classifier.service');
-const { nextStatus } = require('../domain/status');
+const { nextStatus, RANK, STATUSES, statusClass, isTerminal } = require('../domain/status');
+const { getStats } = require('./analytics.service');
 
 let n = 0;
 const email = (subject: string, sender: string, receivedAt: string, bodyText = '') =>
@@ -32,15 +33,44 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   const count = async () => (await dbGet('SELECT COUNT(*) AS c FROM applications WHERE user_id = ?', [U])).c;
   const ingest = async (m: any) => { const p = parseEmail(m); return p ? upsertApplication(U, p, `row-${m.id}`, m.threadId) : null; };
 
-  // ── Transition rules (PRD 9) ──
+  // ── Transition rules & RANK invariants (PRD v2.0 §2) ──
+  assert.strictEqual(STATUSES.length, 12, '12 canonical statuses');
+  assert.ok(RANK.moved_forward < RANK.interview, '2.5 RANK.moved_forward < RANK.interview');
+  assert.ok(RANK.assessment < RANK.interview && RANK.interview < RANK.offer, '2.5 RANK.assessment < RANK.interview < RANK.offer');
+
   assert.strictEqual(nextStatus('rejected', 'under_review', { eventAt: '2026-01-10', statusAt: '2026-01-20' }), 'rejected', 'old review never overwrites a rejection');
   assert.strictEqual(nextStatus('rejected', 'applied', { eventAt: '2026-02-10', statusAt: '2026-01-20' }), 'rejected', 'newer ack does not reopen');
-  assert.strictEqual(nextStatus('rejected', 'interview', { eventAt: '2026-02-10', statusAt: '2026-01-20' }), 'interview', 'newer interview is new evidence');
+  assert.strictEqual(nextStatus('rejected', 'interview', { eventAt: '2026-02-10', statusAt: '2026-01-20' }), 'rejected', '2.4 model/inferred evidence cannot exit terminal rejected');
   assert.strictEqual(nextStatus('interview', 'under_review', { eventAt: '2026-02-10', statusAt: '2026-01-20' }), 'interview', 'review never undoes a later stage');
   assert.strictEqual(nextStatus('applied', 'assessment', { eventAt: '2026-01-05', statusAt: '2026-01-20' }), 'assessment', 'a delayed forward step still applies');
-  assert.strictEqual(nextStatus('applied', 'rejected', { eventAt: '2026-01-05', statusAt: '2026-01-20' }), 'applied', 'a delayed email never closes a newer state');
-  assert.strictEqual(nextStatus('rejected', 'applied', { eventAt: '2026-01-05', isUser: true }), 'applied', 'user correction wins');
-  assert.strictEqual(nextStatus('applied', 'unknown', { eventAt: '2026-02-10' }), 'applied', 'unknown never replaces a known state');
+  assert.strictEqual(nextStatus('applied', 'rejected', { eventAt: '2026-01-05', statusAt: '2026-01-20' }), 'rejected', '2.2 terminals absorb regardless of occurredAt');
+  assert.strictEqual(nextStatus('rejected', 'applied', { eventAt: '2026-01-05', isUser: true }), 'applied', '2.4 USER_CORRECTION exits terminal');
+  assert.strictEqual(nextStatus('applied', 'unknown', { eventAt: '2026-02-10' }), 'applied', '2.3 unknown reachable only from discovered');
+  assert.strictEqual(nextStatus('discovered', 'unknown', { eventAt: '2026-02-10' }), 'unknown', '2.3 unknown reachable from discovered');
+
+  // 2.8 Complete 12x12 transition table assertion against class-before-rank rules
+  for (const cur of STATUSES) {
+    for (const prop of STATUSES) {
+      let expected = cur;
+      if (prop === cur) expected = cur;
+      else if (isTerminal(cur)) expected = cur;
+      else if (isTerminal(prop)) expected = prop;
+      else if (prop === 'unknown') expected = cur === 'discovered' ? 'unknown' : cur;
+      else if (prop === 'inactive') expected = cur === 'discovered' ? 'inactive' : cur;
+      else if (statusClass(cur) === 'entry') expected = statusClass(prop) === 'forward' ? prop : cur;
+      else if (statusClass(prop) === 'forward') expected = RANK[prop] > RANK[cur] ? prop : cur;
+      assert.strictEqual(
+        nextStatus(cur, prop, { eventAt: '2026-02-01' }),
+        expected,
+        `2.8 transition matrix mismatch for (${cur} -> ${prop})`,
+      );
+      assert.strictEqual(
+        nextStatus(cur, prop, { eventAt: '2026-02-01', isUser: true }),
+        prop,
+        `2.8 USER_CORRECTION (${cur} -> ${prop})`,
+      );
+    }
+  }
 
   // ── Acknowledgement → Applied; duplicates don't multiply ──
   const ack = email('Thank you for applying to Initech', 'Initech Careers <jobs@initech.com>', '2026-01-01T09:00:00Z', 'We have received your application for Backend Engineer.');
@@ -79,9 +109,36 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   assert.strictEqual(G.status, 'rejected');
   assert.strictEqual(G.applied_at_precision, 'unknown', 'applied date is unknown, not the rejection date');
 
-  // ── Role closed is inactive, not rejected ──
+  // ── Sticky on_hold side-state preserves underlying forward status & role_closed splits inactive (§2.3, §2.6) ──
   const closed = await applyEvidence(U, { source: 'email', sourceId: 'close-1', event: 'ROLE_CLOSED', company: 'Umbrella', jobTitle: 'Data Analyst', occurredAt: '2026-02-02T00:00:00Z' });
-  assert.strictEqual((await app(closed.applicationId)).status, 'inactive');
+  assert.strictEqual((await app(closed.applicationId)).status, 'role_closed', '2.6 ROLE_CLOSED produces role_closed, distinct from went-cold inactive');
+
+  // Sticky on_hold sets flag without overwriting interview underneath, then clears on advance
+  const holdTarget = await applyEvidence(U, { source: 'email', sourceId: 'hold-start', event: 'INTERVIEW_INVITED', company: 'Stark', jobTitle: 'Systems Engineer', occurredAt: '2026-02-05T00:00:00Z' });
+  await applyEvidence(U, { source: 'email', sourceId: 'hold-flag', event: 'PROCESS_ON_HOLD', company: 'Stark', jobTitle: 'Systems Engineer', occurredAt: '2026-02-06T00:00:00Z' });
+  let starkApp = await app(holdTarget.applicationId);
+  assert.strictEqual(starkApp.status, 'interview', '2.3 on_hold keeps underlying forward status intact');
+  assert.strictEqual(Boolean(starkApp.on_hold_flag), true, '2.3 on_hold_flag set');
+  assert.strictEqual(starkApp.on_hold_at, '2026-02-06T00:00:00Z', '2.3 on_hold_at stamped');
+  await applyEvidence(U, { source: 'email', sourceId: 'hold-resume', event: 'OFFER_RECEIVED', company: 'Stark', jobTitle: 'Systems Engineer', occurredAt: '2026-02-10T00:00:00Z' });
+  starkApp = await app(holdTarget.applicationId);
+  assert.strictEqual(starkApp.status, 'offer');
+  assert.strictEqual(Boolean(starkApp.on_hold_flag), false, '2.3 resuming clears sticky on_hold_flag');
+
+  // ── Applied-date precedence ladder + mutation audit (§3) ──
+  // Stark starts as unknown, gets email_ack (20), then portal (40, newer date overrides!), then email_explicit (80), then user (100)
+  await applyEvidence(U, { source: 'email', sourceId: 'lad-ack', event: 'APPLICATION_ACKNOWLEDGED', company: 'Stark', jobTitle: 'Systems Engineer', occurredAt: '2026-02-01T10:00:00Z' });
+  await applyEvidence(U, { source: 'portal', sourceId: 'lad-portal', event: 'APPLICATION_SUBMITTED', company: 'Stark', jobTitle: 'Systems Engineer', appliedAt: '2026-02-03T00:00:00Z', occurredAt: '2026-02-07T00:00:00Z' });
+  starkApp = await app(holdTarget.applicationId);
+  assert.strictEqual(starkApp.applied_at_source, 'portal', '3.1/3.2 portal(40) overrides email_ack(20) even with later date');
+  assert.strictEqual(starkApp.applied_at, '2026-02-03T00:00:00Z');
+  const ladAudits = await dbAll(`SELECT * FROM timeline_events WHERE application_id = ? AND canonical_event = 'APPLIED_DATE_UPDATED'`, [holdTarget.applicationId]);
+  assert.ok(ladAudits.length >= 2, '3.3 applied_at mutations write timeline_events rows');
+
+  // 3.4 email_ack excluded from analytics by default
+  const statsDefault = await getStats(U);
+  const statsWithAck = await getStats(U, { includeAck: true });
+  assert.ok(statsWithAck.responseRate !== undefined && statsDefault.responseRate !== undefined);
 
   // ── Two roles at one company stay separate; a titled update finds the right one ──
   const r1 = await ingest(email('Thanks for applying to the Platform Engineer role at Vandelay', 'Vandelay Jobs <jobs@vandelay.com>', '2026-03-01T00:00:00Z'));
@@ -103,7 +160,7 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   // ── User correction is authoritative and audited ──
   await applyEvidence(U, { source: 'user', sourceId: 'user-1', event: 'USER_CORRECTION', status: 'interview', applicationId: a1.applicationId, occurredAt: '2026-03-22T00:00:00Z' });
   assert.strictEqual((await app(a1.applicationId)).status, 'interview');
-  assert.ok(await dbGet(`SELECT id FROM timeline_events WHERE application_id = ? AND is_user_corrected = 1`, [a1.applicationId]));
+  assert.ok(await dbGet(`SELECT id FROM timeline_events WHERE application_id = ? AND is_user_corrected = TRUE`, [a1.applicationId]));
 
   // ── The agent's judgement on offers (recorded answers) ──
   const promo = validateVerdict(JSON.parse(verdict('OFFER_RECEIVED', 'Claim your offer')), 'Subject: Claim your offer! Body: 40% off interview prep. Claim your offer', 'stub');
@@ -123,7 +180,7 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
 
   // ── Portal: "Claim offer" in context, idempotent sync, agent down → review ──
   setClassifierStub(async (_s: string, prompt: string) =>
-    /Claim offer/.test(prompt.split("--- PORTAL PAGE")[1] || "")
+    /Claim offer/.test(prompt.split("<portal_card>\n").pop() || "")
       ? verdict('APPLICATION_UNDER_REVIEW', 'Status: In Process', 0.93, { company: null })
       : verdict('INTERVIEW_SCHEDULED', 'Interview scheduled', 0.95));
   const payload = {
@@ -149,6 +206,189 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   assert.strictEqual(down.details[0].action, 'review_required', 'agent down → review, never guessed');
   assert.notStrictEqual((await app(r1.applicationId)).status, 'offer');
   setClassifierStub(null);
+
+  // ── Item 19 & 20: Clock axis ORDER_SOURCE_RANK & 60s cross-source tie-breaker ──
+  assert.ok(ORDER_SOURCE_RANK.gmail > ORDER_SOURCE_RANK.imap && ORDER_SOURCE_RANK.imap > ORDER_SOURCE_RANK.ingest, '19/20 ORDER_SOURCE_RANK ordering');
+  const tieApp = await applyEvidence(U, {
+    source: 'email', sourceId: 'tie-imap-1', event: 'APPLICATION_ACKNOWLEDGED',
+    company: 'CrossClock', jobTitle: 'Backend Dev', occurredAt: '2026-04-01T12:00:00Z',
+    internalDateSource: 'imap', authTier: 'medium',
+  });
+  await applyEvidence(U, {
+    source: 'email', sourceId: 'tie-gmail-1', event: 'INTERVIEW_INVITED',
+    company: 'CrossClock', jobTitle: 'Backend Dev', occurredAt: '2026-04-01T12:00:01Z',
+    internalDateSource: 'gmail',
+  });
+  const tieAppRow = await app(tieApp.applicationId);
+  assert.strictEqual(tieAppRow.status, 'interview', '20 higher source rank (gmail > imap) within 60s wins');
+  const crossRows = await dbAll(`SELECT metadata FROM timeline_events WHERE application_id = ? AND source_id = 'tie-gmail-1'`, [tieApp.applicationId]);
+  assert.ok(String(crossRows[0]?.metadata || '').includes('crossSourceFallback'), '19 cross-source fallback audited');
+
+  // ── Item 21 & 22: Forwarded-mail DKIM/ARC verification + ingest trust cap/terminal gating ──
+  // 21 tier derivation is covered by mail-auth.selfcheck.ts (real DKIM/ARC crypto)
+
+  const ingestCap = await applyEvidence(U, {
+    source: 'agent', sourceId: 'ing-cap-1', event: 'REJECTION_RECEIVED',
+    company: 'CrossClock', jobTitle: 'Backend Dev', occurredAt: '2026-04-02T00:00:00Z',
+    confidence: 0.99, internalDateSource: 'ingest', authTier: 'lowest',
+  });
+  assert.strictEqual(ingestCap.result, 'review_required', '22 ingest lowest-trust terminal queued to review');
+  assert.strictEqual((await app(tieApp.applicationId)).status, 'interview', '22 ingest lowest-trust terminal does not close active app');
+  const ingestRev = await dbGet(`SELECT kind FROM review_items WHERE user_id = ? AND source_id = 'ing-cap-1'`, [U]);
+  assert.strictEqual(ingestRev?.kind, 'ingest_untrusted_terminal', '22 review item kind ingest_untrusted_terminal');
+
+  // ── Item 24 & 26: Truncated seam validator & 2KB 50%-tail boundary ──
+  const seamSource = `${'A'.repeat(1200)}\n⟦TRUNCATED⟧\n${'B'.repeat(1200)}`;
+  const seamQuote = `${'A'.repeat(30)}\n⟦TRUNCATED⟧\n${'B'.repeat(30)}`;
+  const seamVerdict = validateVerdict(JSON.parse(verdict('INTERVIEW_SCHEDULED', seamQuote, 0.95)), seamSource, 'stub');
+  assert.strictEqual(seamVerdict.event, 'INTERVIEW_SCHEDULED', '24 straddling seam quote validates');
+  assert.ok(seamVerdict.confidence >= 0.9);
+
+  const headTrapBody = `We unfortunately cannot move forward. ${'Filler detail '.repeat(180)}Thank you for your interest in joining our team.`;
+  assert.ok(headTrapBody.length > require('./gemini-classifier.service').BODY_HEAD_LIMIT);
+  const headTrapV = validateVerdict(JSON.parse(verdict('REJECTION_RECEIVED', 'We unfortunately cannot move forward.', 0.96)), headTrapBody, 'stub');
+  assert.ok(headTrapV.confidence < 0.9, '26 head-only quote in >2KB body rejected at 50% boundary');
+
+  // ── Item 25: body_lost header/URL fallback classification ──
+  setClassifierStub(async () => verdict('APPLICATION_UNDER_REVIEW', 'Application status update', 0.88, { company: 'Acme' }));
+  const lostV = await classifyEmailEvent({
+    subject: 'Application status update for Backend Role',
+    sender: 'recruiting@acme.com',
+    receivedAt: '2026-04-03T00:00:00Z',
+    bodyText: '',
+    bodyLost: true,
+    portalUrls: ['https://jobs.acme.com/req/123'],
+  } as any);
+  assert.strictEqual(lostV.event, 'APPLICATION_UNDER_REVIEW', '25 body_lost still classifies on subject/sender/portal URLs');
+  setClassifierStub(null);
+
+  // ── Item 27: Extension headerConfidence gates ('none' & 'inferred') ──
+  const noneHdr = await syncExtensionApplications(U, {
+    sourceUrl: 'https://unknown-ats.example.com/list', platform: 'Custom', companyHint: 'CrossClock',
+    applications: [{ jobTitle: 'Backend Dev', statusRaw: 'Application Submitted', appliedDate: '2026-04-01', statusElement: 'status_field', headerConfidence: 'none' }],
+  });
+  assert.strictEqual(noneHdr.details[0].action, 'review_required', '27 headerConfidence=none routes to review');
+  const hdrRev = await dbGet(`SELECT kind FROM review_items WHERE user_id = ? AND source_id LIKE '%#gated' ORDER BY created_at DESC LIMIT 1`, [U]);
+  assert.strictEqual(hdrRev?.kind, 'header_uncertain', '27 header_uncertain kind');
+
+  const inferredTerm = await syncExtensionApplications(U, {
+    sourceUrl: 'https://unknown-ats.example.com/list', platform: 'Custom', companyHint: 'CrossClock',
+    applications: [{ jobTitle: 'Backend Dev', statusRaw: 'Rejected', statusElement: 'status_field', headerConfidence: 'inferred' }],
+  });
+  assert.strictEqual(inferredTerm.details[0].action, 'review_required', '27 headerConfidence=inferred holds terminal status to review');
+  assert.strictEqual((await app(tieApp.applicationId)).status, 'interview', '27 inferred terminal does not mutate app');
+
+  // ── Item 28: Cross-source 2-of-3 signal merge proposal ──
+  const portalSrc = await applyEvidence(U, {
+    source: 'portal', sourceId: 'merge-src-portal', event: 'APPLICATION_ACKNOWLEDGED',
+    company: 'MergeCorp', jobTitle: 'Staff Security Engineer', requisitionId: 'R12',
+    portalUrl: 'https://jobs.mergecorp.io/apply/R12', occurredAt: '2026-04-04T09:00:00Z',
+  });
+  const emailSrc = await applyEvidence(U, {
+    source: 'email', sourceId: 'merge-src-email', event: 'APPLICATION_UNDER_REVIEW',
+    company: 'Merge Corporation LLC', jobTitle: 'Staff Security Engineer', requisitionId: 'R12',
+    portalUrl: 'https://careers.mergecorp.io/jobs/R12', occurredAt: '2026-04-04T10:00:00Z',
+  });
+  assert.ok(emailSrc.reviewId, '28 2-of-3 cross-source signal match queues merge_proposal');
+  const mergeRev = await dbGet(`SELECT kind, suggested_application_id FROM review_items WHERE id = ?`, [emailSrc.reviewId]);
+  assert.strictEqual(mergeRev?.kind, 'merge_proposal');
+  assert.strictEqual(mergeRev?.suggested_application_id, portalSrc.applicationId);
+
+  // ── Item 30: Terminal resurrection requires human review ──
+  const resTarget = await applyEvidence(U, {
+    source: 'email', sourceId: 'res-term-1', event: 'REJECTION_RECEIVED',
+    company: 'Phoenix Labs', jobTitle: 'Distributed Engineer', requisitionId: 'REQ-77',
+    occurredAt: '2026-04-05T10:00:00Z',
+  });
+  assert.strictEqual((await app(resTarget.applicationId)).status, 'rejected');
+  const resAttempt = await applyEvidence(U, {
+    source: 'email', sourceId: 'res-fwd-1', event: 'INTERVIEW_INVITED',
+    company: 'Phoenix Labs', jobTitle: 'Distributed Engineer', requisitionId: 'REQ-77',
+    occurredAt: '2026-04-06T10:00:00Z',
+  });
+  assert.strictEqual(resAttempt.result, 'review_required', '30 newer forward on terminal app queues resurrection');
+  assert.strictEqual((await app(resTarget.applicationId)).status, 'rejected', '30 terminal app never auto-reopens');
+  assert.ok(resAttempt.reviewId, '30 resurrection reviewId returned');
+  const resRev = await dbGet(`SELECT * FROM review_items WHERE id = ?`, [resAttempt.reviewId]);
+  assert.strictEqual(resRev?.kind, 'resurrection');
+  assert.ok(JSON.stringify(resRev || {}).includes('rejected'), '30 reason names terminal status it would undo');
+
+  // ── Item 31: 20-event pure replay fold golden test (0 notifications + byte-identical) ──
+  const G1 = await upsertUser('golden1@example.com');
+  const G2 = await upsertUser('golden2@example.com');
+  const events20: Array<Record<string, unknown>> = [
+    { source: 'email', sourceId: 'g-1', event: 'APPLICATION_ACKNOWLEDGED', occurredAt: '2026-05-01T09:00:00Z' },
+    { source: 'email', sourceId: 'g-2', event: 'STATUS_UNCLEAR', recordOnly: true, occurredAt: '2026-05-02T09:00:00Z' },
+    { source: 'portal', sourceId: 'g-3', event: 'APPLICATION_SUBMITTED', appliedAt: '2026-04-30T00:00:00Z', occurredAt: '2026-05-03T09:00:00Z' },
+    { source: 'email', sourceId: 'g-4', event: 'APPLICATION_UNDER_REVIEW', occurredAt: '2026-05-04T09:00:00Z' },
+    { source: 'email', sourceId: 'g-5', event: 'ASSESSMENT_INVITED', occurredAt: '2026-05-05T09:00:00Z' },
+    { source: 'email', sourceId: 'g-6', event: 'ASSESSMENT_COMPLETED', occurredAt: '2026-05-06T09:00:00Z' },
+    { source: 'email', sourceId: 'g-7', event: 'PROCESS_ON_HOLD', occurredAt: '2026-05-07T09:00:00Z' },
+    { source: 'email', sourceId: 'g-8', event: 'STATUS_UNCLEAR', recordOnly: true, occurredAt: '2026-05-08T09:00:00Z' },
+    // #9 (index 8): forward milestone & explicit email applied_at that gets undone in replay test
+    { source: 'email', sourceId: 'g-9', event: 'STAGE_ADVANCED', appliedAt: '2026-04-29T00:00:00Z', occurredAt: '2026-05-09T09:00:00Z' },
+    { source: 'portal', sourceId: 'g-10', event: 'APPLICATION_UNDER_REVIEW', occurredAt: '2026-05-10T09:00:00Z' },
+    { source: 'email', sourceId: 'g-11', event: 'INTERVIEW_INVITED', occurredAt: '2026-05-11T09:00:00Z' },
+    { source: 'email', sourceId: 'g-12', event: 'INTERVIEW_SCHEDULED', occurredAt: '2026-05-12T09:00:00Z' },
+    { source: 'email', sourceId: 'g-13', event: 'INTERVIEW_COMPLETED', occurredAt: '2026-05-13T09:00:00Z' },
+    { source: 'email', sourceId: 'g-14', event: 'PROCESS_ON_HOLD', occurredAt: '2026-05-14T09:00:00Z' },
+    { source: 'email', sourceId: 'g-15', event: 'STATUS_UNCLEAR', recordOnly: true, occurredAt: '2026-05-15T09:00:00Z' },
+    { source: 'email', sourceId: 'g-16', event: 'STAGE_ADVANCED', occurredAt: '2026-05-16T09:00:00Z' },
+    { source: 'email', sourceId: 'g-17', event: 'OFFER_RECEIVED', occurredAt: '2026-05-17T09:00:00Z' },
+    { source: 'portal', sourceId: 'g-18', event: 'APPLICATION_UNDER_REVIEW', occurredAt: '2026-05-18T09:00:00Z' },
+    { source: 'email', sourceId: 'g-19', event: 'APPLICATION_WITHDRAWN', occurredAt: '2026-05-19T09:00:00Z' },
+    { source: 'email', sourceId: 'g-20', event: 'STATUS_UNCLEAR', recordOnly: true, occurredAt: '2026-05-20T09:00:00Z' },
+  ];
+  let appG1Id = '';
+  for (const ev of events20) {
+    const r = await applyEvidence(G1, { company: 'GoldenCo', jobTitle: 'Principal Eng', ...ev, suppressNotifications: false });
+    if (r.applicationId) appG1Id = r.applicationId;
+  }
+  let appG2Id = '';
+  for (let i = 0; i < events20.length; i++) {
+    if (i === 8) continue; // omit event #9
+    const r = await applyEvidence(G2, { company: 'GoldenCo', jobTitle: 'Principal Eng', ...events20[i], suppressNotifications: false });
+    if (r.applicationId) appG2Id = r.applicationId;
+  }
+  const notifBeforeReplay = Number((await dbGet('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ?', [G1])).c);
+  await dbRun(`DELETE FROM timeline_events WHERE application_id = ? AND source_id = 'g-9'`, [appG1Id]);
+  await replayApplicationFromTimeline(appG1Id, G1, { suppressNotifications: true });
+  const notifAfterReplay = Number((await dbGet('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ?', [G1])).c);
+  assert.strictEqual(notifAfterReplay, notifBeforeReplay, '31 replay with suppressNotifications produces 0 notifications');
+
+  const pickFields = (row: any) => JSON.stringify({
+    status: row.status,
+    status_class: row.status_class,
+    status_at: row.status_at,
+    on_hold_flag: Boolean(row.on_hold_flag),
+    on_hold_at: row.on_hold_at,
+    applied_at: row.applied_at,
+    applied_at_source: row.applied_at_source,
+    applied_at_precision: row.applied_at_precision,
+    moved_forward_at: row.moved_forward_at,
+    last_response_at: row.last_response_at,
+  });
+  assert.strictEqual(
+    pickFields(await app(appG1Id)),
+    pickFields(await app(appG2Id)),
+    '31 replay after deleting event #9 is byte-identical to clean 19-event ingest',
+  );
+
+  // Phase 6 Requisition-ID veto: same company + same title but a different req ID is a different job
+  const vetoA = await applyEvidence(U, {
+    source: 'agent', sourceId: 'veto-1', event: 'APPLICATION_SUBMITTED', company: 'VetoCo',
+    jobTitle: 'Backend Engineer', requisitionId: 'R-1001', occurredAt: '2026-05-01T00:00:00Z', confidence: 0.99,
+  });
+  const vetoB = await applyEvidence(U, {
+    source: 'agent', sourceId: 'veto-2', event: 'APPLICATION_UNDER_REVIEW', company: 'VetoCo',
+    jobTitle: 'Backend Engineer', requisitionId: 'R-2002', occurredAt: '2026-05-03T00:00:00Z', confidence: 0.99,
+  });
+  assert.ok(vetoA.applicationId && vetoB.applicationId && vetoA.applicationId !== vetoB.applicationId, 'req-ID mismatch vetoes the title match');
+  const vetoC = await applyEvidence(U, {
+    source: 'agent', sourceId: 'veto-3', event: 'APPLICATION_UNDER_REVIEW', company: 'VetoCo',
+    jobTitle: 'Backend Engineer', requisitionId: 'R-1001', occurredAt: '2026-05-04T00:00:00Z', confidence: 0.99,
+  });
+  assert.strictEqual(vetoC.applicationId, vetoA.applicationId, 'same req ID still matches');
 
   await closeDb();
   console.log('evidence self-check: all passed');

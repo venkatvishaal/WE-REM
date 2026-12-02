@@ -95,7 +95,11 @@ export default function Sidebar({ unreadCount, reviewCount = 0 }: SidebarProps) 
             <ClipboardCheck size={18} />
             <span>Review</span>
           </div>
-          {reviewCount > 0 && <span className="sidebar-badge" aria-label={`${reviewCount} items to review`}>{reviewCount > 99 ? '99+' : reviewCount}</span>}
+          {reviewCount > 0 && (
+            <span className="sidebar-badge" aria-label={`${reviewCount} items to review`} title={`${reviewCount} / 100 items in Review queue`}>
+              {reviewCount}
+            </span>
+          )}
         </NavLink>
 
         <div className="sidebar-section-label">System</div>

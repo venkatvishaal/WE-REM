@@ -6,10 +6,10 @@ export const STATUSES = [
   { value: 'moved_forward', label: 'Moved forward', dot: 'screening', color: 'var(--status-screening)' },
   { value: 'interview', label: 'Interview', dot: 'interview', color: 'var(--status-interview)' },
   { value: 'offer', label: 'Offer', dot: 'offer', color: 'var(--status-offer)' },
-  { value: 'on_hold', label: 'On hold', dot: 'applied', color: 'var(--text-muted)' },
   { value: 'rejected', label: 'Rejected', dot: 'rejected', color: 'var(--status-rejected)' },
-  { value: 'inactive', label: 'Role closed', dot: 'rejected', color: 'var(--text-muted)' },
+  { value: 'role_closed', label: 'Role closed', dot: 'rejected', color: 'var(--text-muted)' },
   { value: 'withdrawn', label: 'Withdrawn', dot: 'rejected', color: 'var(--text-muted)' },
+  { value: 'inactive', label: 'Inactive', dot: 'applied', color: 'var(--text-muted)' },
   { value: 'discovered', label: 'Discovered', dot: 'applied', color: 'var(--text-muted)' },
   { value: 'unknown', label: 'Unknown', dot: 'applied', color: 'var(--text-muted)' },
 ] as const;

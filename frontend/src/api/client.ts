@@ -51,6 +51,8 @@ export interface Application {
   applied_at_source?: string | null;
   applied_at_precision?: string | null;
   status_source?: string | null;
+  on_hold_flag?: number;
+  on_hold_at?: string | null;
   needs_review?: number;
 }
 
@@ -87,7 +89,8 @@ export interface TimelineEvent {
 
 export interface ReviewItem {
   id: string;
-  kind: 'uncertain' | 'ambiguous_status' | 'unmatched' | 'weak_match' | 'no_company';
+  kind: 'uncertain' | 'ambiguous_status' | 'unmatched' | 'weak_match' | 'no_company' | 'header_uncertain' | 'merge_proposal' | 'resurrection' | 'low_confidence_sample' | 'ingest_untrusted_terminal';
+  groupKey?: string;
   source: string;
   created_at: string;
   event: string;
@@ -178,6 +181,7 @@ export const api = {
     update: (id: string, data: Partial<Application>) =>
       request<Application>(`/applications/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
     delete: (id: string) => request(`/applications/${id}`, { method: 'DELETE' }),
+    unmerge: (id: string) => request<{ success: boolean; restoredApplicationId: string }>(`/applications/${id}/unmerge`, { method: 'POST' }),
     timeline: (id: string) => request<TimelineEvent[]>(`/applications/${id}/timeline`),
     addNote: (id: string, content: string) =>
       request<TimelineEvent>(`/applications/${id}/notes`, {
@@ -203,10 +207,20 @@ export const api = {
 
   // ── Stats ─────────────────────────────────────────────────────
   reviews: {
-    list: () => request<{ count: number; data: ReviewItem[] }>('/reviews'),
-    count: () => request<{ count: number }>('/reviews/count'),
-    resolve: (id: string, body: { action: 'confirm' | 'link' | 'create' | 'correct' | 'ignore' | 'not_job'; applicationId?: string; status?: string }) =>
+    list: () =>
+      request<{
+        count: number;
+        queueCap?: number;
+        confidenceBand?: { reviewMin: number; autoApplyMin: number };
+        recentResolved?: Array<{ id: string; kind: string; resolution: string | null; resolved_at: string }>;
+        data: ReviewItem[];
+      }>('/reviews'),
+    count: () => request<{ count: number; queueCap?: number }>('/reviews/count'),
+    resolve: (id: string, body: { action: 'confirm' | 'link' | 'create' | 'correct' | 'ignore' | 'not_job' | 'merge'; applicationId?: string; status?: string }) =>
       request<{ success: boolean; applicationId?: string }>('/reviews/' + id + '/resolve', { method: 'POST', body: JSON.stringify(body) }),
+    bulkResolve: (ids: string[], action: 'confirm' | 'ignore' | 'not_job') =>
+      request<{ success: boolean; resolved: number; skipped: number }>('/reviews/bulk', { method: 'POST', body: JSON.stringify({ ids, action }) }),
+    undo: (id: string) => request<{ success: boolean; replayedApplications: number }>(`/reviews/${id}/undo`, { method: 'POST' }),
   },
 
   stats: {
@@ -225,8 +239,25 @@ export const api = {
 
   // ── Extension ──────────────────────────────────────────────────
   extension: {
-    generateToken: () => request<{ token: string }>('/extension/token', { method: 'POST' }),
+    generateToken: (label?: string) => request<{ token: string }>('/extension/token', { method: 'POST', body: JSON.stringify({ label }) }),
+    createPairCode: (label?: string) => request<{ code: string; expiresAt: string }>('/extension/pair-code', { method: 'POST', body: JSON.stringify({ label }) }),
+    listTokens: () => request<Array<{ id: string; device_id: string; label: string; issued_at: string; expires_at: string; revoked_at: string | null; last_used_at: string | null }>>('/extension/tokens'),
+    revokeToken: (id: string) => request<{ success: boolean }>(`/extension/tokens/${id}`, { method: 'DELETE' }),
     ping: () => request<{ connected: boolean }>('/extension/ping'),
+  },
+
+  // ── Alternative Email Ingest (§6) ─────────────────────────────
+  ingest: {
+    status: () => request<{
+      forwardingAddress: string;
+      forwardingToken: string;
+      gmail: { connected: boolean; status: string; verificationMode: 'verified' | 'testing_100_user_cap' };
+      imap: { configured: boolean; host?: string; port?: number; username?: string };
+    }>('/ingest/status'),
+    rotateForwardToken: () => request<{ forwardingAddress: string; forwardingToken: string }>('/ingest/forward-token/rotate', { method: 'POST' }),
+    saveImap: (cfg: { host: string; port: number; username: string; password: string; test?: boolean }) =>
+      request<{ success: boolean; configured: boolean }>('/ingest/imap', { method: 'POST', body: JSON.stringify(cfg) }),
+    clearImap: () => request<{ success: boolean }>('/ingest/imap', { method: 'DELETE' }),
   },
 
   // ── AI Context Agent ──────────────────────────────────────────

@@ -16,6 +16,7 @@ export interface ExtractedApplication {
   rejectedDate?: string;
   location?: string;
   portalUrl?: string;
+  headerConfidence?: 'exact' | 'inferred' | 'none';
 }
 
 export interface PortalDetection {
@@ -47,8 +48,45 @@ export interface SyncResult {
 export interface ExtensionConfig {
   apiUrl: string;
   token: string;
+  deviceId?: string;
+  /** On/off switch for the background stale-first portal check. */
   autoSync: boolean;
   showOverlay: boolean;
+  cadenceHours: 4 | 8 | 24;
+  /** An application is due when its last activity is older than this many days. */
+  staleDays: number;
+  /** Local hours 0-23; equal values turn quiet hours off. A range may wrap midnight (22 → 7). */
+  quietStart: number;
+  quietEnd: number;
+}
+
+export interface DueApplication {
+  id: string;
+  companyName: string;
+  jobTitle: string;
+  status: string;
+  portalUrl: string;
+  lastActivityAt: string;
+}
+
+/** GET /api/extension/due response. */
+export interface DueResponse {
+  days: number;
+  hosts: Record<string, DueApplication[]>;
+}
+
+export type HostState = 'auth_expired';
+
+export interface RunDigest {
+  at: string;
+  /** Portal pages opened and synced. */
+  synced: number;
+  updated: number;
+  review: number;
+  /** Hosts that need the user to sign in again. */
+  authExpired: string[];
+  /** Hosts whose page timed out or failed. */
+  failed: string[];
 }
 
 export type MessageType =
@@ -59,4 +97,7 @@ export type MessageType =
   | { type: 'GET_CONFIG' }
   | { type: 'CONFIG_UPDATED'; data: ExtensionConfig }
   | { type: 'IMPORT_APPLICATION'; data: ExtractedApplication & { companyName: string } }
-  | { type: 'PING' };
+  | { type: 'PAIR_CODE'; code: string; label?: string }
+  | { type: 'PING' }
+  | { type: 'LOGIN_PAGE'; url: string }
+  | { type: 'RUN_NOW' };

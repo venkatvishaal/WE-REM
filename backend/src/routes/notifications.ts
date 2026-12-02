@@ -8,7 +8,7 @@ const router = Router();
 router.get('/', ah(async (req: Request, res: Response) => {
   const { unread_only, limit = '50' } = req.query as Record<string, string>;
   const limitNum = Math.min(200, Math.max(1, parseInt(limit) || 50));
-  const unread = unread_only === 'true' ? 'AND n.read = 0' : '';
+  const unread = unread_only === 'true' ? 'AND n.read = FALSE' : '';
 
   const notifications = await dbAll(
     `SELECT n.*, a.company_name, a.job_title FROM notifications n
@@ -16,7 +16,7 @@ router.get('/', ah(async (req: Request, res: Response) => {
      WHERE n.user_id = ? ${unread} ORDER BY n.sent_at DESC LIMIT ?`,
     [uid(req), limitNum],
   );
-  const unreadCount = (await dbGet<{ count: number }>('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0', [uid(req)]))?.count ?? 0;
+  const unreadCount = (await dbGet<{ count: number }>('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = FALSE', [uid(req)]))?.count ?? 0;
   res.json({ data: notifications, unreadCount });
 }));
 
@@ -40,12 +40,12 @@ router.post('/test-telegram', ah(async (req: Request, res: Response) => {
 }));
 
 router.patch('/read-all', ah(async (req: Request, res: Response) => {
-  await dbRun('UPDATE notifications SET read = 1 WHERE user_id = ?', [uid(req)]);
+  await dbRun('UPDATE notifications SET read = TRUE WHERE user_id = ?', [uid(req)]);
   res.json({ success: true });
 }));
 
 router.patch('/:id/read', ah(async (req: Request, res: Response) => {
-  await dbRun('UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?', [req.params.id, uid(req)]);
+  await dbRun('UPDATE notifications SET read = TRUE WHERE id = ? AND user_id = ?', [req.params.id, uid(req)]);
   res.json({ success: true });
 }));
 
@@ -55,7 +55,7 @@ router.delete('/:id', ah(async (req: Request, res: Response) => {
 }));
 
 router.delete('/', ah(async (req: Request, res: Response) => {
-  await dbRun('DELETE FROM notifications WHERE user_id = ? AND read = 1', [uid(req)]);
+  await dbRun('DELETE FROM notifications WHERE user_id = ? AND read = TRUE', [uid(req)]);
   res.json({ success: true });
 }));
 
@@ -70,7 +70,7 @@ router.get('/stream', (req: Request, res: Response) => {
   const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 30000);
   // shortcut: polls the DB every 30s per open tab; fine for ~100 users, switch to LISTEN/NOTIFY if it grows
   const poll = setInterval(() => {
-    dbAll(`SELECT * FROM notifications WHERE user_id = ? AND read = 0 AND channels LIKE '%desktop%' ORDER BY sent_at DESC LIMIT 5`, [userId])
+    dbAll(`SELECT * FROM notifications WHERE user_id = ? AND read = FALSE AND channels LIKE '%desktop%' ORDER BY sent_at DESC LIMIT 5`, [userId])
       .then((pending) => { if (pending.length > 0) res.write(`data: ${JSON.stringify(pending)}\n\n`); })
       .catch(() => {});
   }, 30000);

@@ -9,8 +9,8 @@ import {
   INTERVIEW_BODY_PATTERN,
 } from '../utils/workday-patterns';
 import { parseEmail, extractEmailMetadata, stripHtml } from './parser.service';
-import { classifyEmailEvent, isGeminiEnabled, ClassifierUnavailable, PROMPT_VERSION, Verdict } from './gemini-classifier.service';
-import { applyEvidence } from './evidence.service';
+import { classifyEmailEvent, isGeminiEnabled, ClassifierUnavailable, PROMPT_VERSION, Verdict, reassembleEmailBody } from './gemini-classifier.service';
+import { applyEvidence, Evidence, REVIEW_CONFIDENCE } from './evidence.service';
 import { stripQuotedReply } from './parser.service';
 
 export type TargetApplicationStatus =
@@ -95,6 +95,28 @@ export function stripEmailBoilerplate(text: string): string {
   cleaned = cleaned.replace(/(?:This\s+email\s+and\s+any\s+files\s+transmitted\s+with\s+it\s+are\s+confidential)[\s\S]*$/i, '');
 
   return cleaned.trim();
+}
+
+const STATUS_SIGNAL_RE = /\b(not moving forward|regret to inform|not selected|no longer under consideration|position has been filled|role closed|requisition closed|pleased to offer|delighted to offer|offer letter|invite you to (?:an? )?interview|interview scheduled|coding assessment|online assessment)\b/i;
+
+/**
+ * 4.5 Counter-extract after stripEmailBoilerplate / stripQuotedReply:
+ * if stripping accidentally removed a sentence bearing a real status keyword, re-inject it
+ * as an explicitly labelled line so validateVerdict() can verify the exact quote.
+ */
+export function counterExtractAfterStrip(rawBeforeStrip: string, strippedText: string): string {
+  const unquotedTailRemoved = rawBeforeStrip
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((line) => {
+      if (!line || line.startsWith('>')) return false;
+      if (/^On .+ wrote:$/i.test(line)) return false;
+      if (!STATUS_SIGNAL_RE.test(line)) return false;
+      return !strippedText.toLowerCase().includes(line.toLowerCase().slice(0, 40));
+    });
+  if (!unquotedTailRemoved.length) return strippedText;
+  const unique = [...new Set(unquotedTailRemoved)].slice(0, 3);
+  return `${strippedText}\n\n[Counter-extracted status signal]: ${unique.join(' | ')}`.trim();
 }
 
 // Position Closed / Cancelled patterns
@@ -254,6 +276,25 @@ const NON_JOB_PATTERNS = [
   /jobalerts-noreply@linkedin\.com|newsletters-noreply@linkedin\.com|recommendationnc@naukri\.com|noreply@njoyn\.com|jobs2web\.com|match\.indeed\.com/i,
   /donotreply@tryhackme|info\.paperpal|e\.udemymail\.com|leetcode\.com|hackerearth\.com|beehiiv\.com|substack\.com|no-reply@lablab\.build|noreply@medium\.com|noreply@glassdoor\.com|noreply@unstop\.news|noreply@wfglobal\.org|no-reply@render\.com|accounts\.google\.com|CloudPlatform-noreply@google\.com|noreply@github\.com|welcome@supabase\.com|streaks@chess\.com|noreply@codingame\.com|DoNotReply@acciojob\.com|kickresume\.com|coursecareers\.com|comptia\.org|pinterest\.com|devinterview\.ai|codecademy\.com/i,
 ];
+
+const AGENT_BATCH_CONCURRENCY = Math.max(1, parseInt(process.env.AGENT_BATCH_CONCURRENCY || '2', 10) || 2);
+let batchActiveCount = 0;
+const batchWaiters: Array<() => void> = [];
+
+/** Global semaphore capping concurrent batch classifier calls (§33) without starving interactive calls. */
+async function withBatchConcurrency<T>(fn: () => Promise<T>): Promise<T> {
+  // The releasing call hands its slot straight to the next waiter (count unchanged), so a newcomer
+  // arriving between release and wake-up can never squeeze past the cap.
+  if (batchActiveCount >= AGENT_BATCH_CONCURRENCY) await new Promise<void>((resolve) => batchWaiters.push(resolve));
+  else batchActiveCount++;
+  try {
+    return await fn();
+  } finally {
+    const next = batchWaiters.shift();
+    if (next) next();
+    else batchActiveCount--;
+  }
+}
 
 export class EmailContextAgent {
   /**
@@ -467,16 +508,16 @@ export class EmailContextAgent {
   private async loadEmailsSafely(userId: string, scope: 'all' | 'unprocessed' | 'mismatches'): Promise<any[]> {
     const whereClause =
       scope === 'unprocessed'
-        ? 'WHERE user_id = ? AND (parsed = 0 OR agent_analyzed_at IS NULL)'
+        ? 'WHERE user_id = ? AND (parsed = FALSE OR agent_analyzed_at IS NULL)'
         : 'WHERE user_id = ?';
     try {
-      return await dbAll<any>(`SELECT * FROM email_messages ${whereClause} ORDER BY received_at ASC`, [userId]);
+      return await dbAll<any>(`SELECT * FROM email_messages ${whereClause} ORDER BY COALESCE(internal_date, received_at) ASC`, [userId]);
     } catch (err: any) {
       if (!/toast|missing chunk/i.test(err?.message || '')) throw err;
-      console.warn('[EmailContextAgent] Detected damaged TOAST body_text row(s); repairing row-by-row...');
+      console.warn('[EmailContextAgent] Detected damaged TOAST body_text row(s); quarantining with body_damaged=1...');
       const metaRows = await dbAll<any>(
-        `SELECT id, user_id, gmail_message_id, application_id, subject, sender, received_at, parsed, agent_analysis_json, agent_analyzed_at, created_at
-         FROM email_messages ${whereClause} ORDER BY received_at ASC`,
+        `SELECT id, user_id, gmail_message_id, thread_id, application_id, subject, sender, received_at, internal_date, internal_date_source, auth_tier, body_tail, body_split, body_lost, parsed, agent_analysis_json, agent_analyzed_at, created_at
+         FROM email_messages ${whereClause} ORDER BY COALESCE(internal_date, received_at) ASC`,
         [userId],
       );
       for (const row of metaRows) {
@@ -485,7 +526,8 @@ export class EmailContextAgent {
           row.body_text = bodyRow?.body_text || '';
         } catch {
           row.body_text = '';
-          await dbRun("UPDATE email_messages SET body_text = '' WHERE id = ?", [row.id]).catch(() => {});
+          // 4.10 Quarantine without clearing body_text so Gmail refetch can repair
+          await dbRun('UPDATE email_messages SET body_damaged = TRUE WHERE id = ? AND user_id = ?', [row.id, userId]).catch(() => {});
         }
       }
       return metaRows;
@@ -540,13 +582,20 @@ export class EmailContextAgent {
     const now = new Date().toISOString();
     let geminiDown = false;
 
+    // Low-confidence verdicts are collected here; at least one per batch is sampled for audit (§6).
+    const drops: Evidence[] = [];
     for (const em of emails) {
-      const body = stripQuotedReply(em.body_text || '');
+      const effectiveReceivedAt = em.internal_date || em.received_at;
+      // 25 When body_lost=TRUE (missing Gmail refetch), classify from subject, sender, and any preserved portal URLs
+      const assembled = em.body_lost
+        ? `[body_lost] ${(em.body_text || '').match(/https?:\/\/\S+/g)?.join(' ') || ''}`.trim()
+        : reassembleEmailBody(em.body_text, em.body_tail, em.body_split);
+      const body = stripQuotedReply(assembled);
       if (this.isHardNonJob(em.subject || '', em.sender || '', body)) {
-        if (!dryRun) await dbRun('UPDATE email_messages SET agent_analyzed_at = ? WHERE id = ?', [now, em.id]);
+        if (!dryRun) await dbRun('UPDATE email_messages SET agent_analyzed_at = ? WHERE id = ? AND user_id = ?', [now, em.id, userId]);
         continue;
       }
-      const ruleAnalysis = this.analyze({ subject: em.subject, sender: em.sender, bodyText: body, receivedAt: em.received_at });
+      const ruleAnalysis = this.analyze({ subject: em.subject, sender: em.sender, bodyText: body, receivedAt: effectiveReceivedAt });
 
       // Cached verdict from the current prompt version, else ask the model (judgement, not keywords)
       let verdict: Verdict | null = null;
@@ -569,17 +618,22 @@ export class EmailContextAgent {
         }
         const hintCompany = ruleAnalysis.companyName !== 'Unknown Company' ? ruleAnalysis.companyName.toLowerCase() : '';
         try {
-          verdict = await classifyEmailEvent({
-            userId,
-            subject: em.subject || '',
-            sender: em.sender || '',
-            receivedAt: em.received_at,
-            bodyText: outcomeText(stripEmailBoilerplate(body)),
-            trackedApps: userApps
-              .filter((a) => !hintCompany || (a.company_name || '').toLowerCase().includes(hintCompany))
-              .slice(0, 8)
-              .map((a) => ({ companyName: a.company_name, jobTitle: a.job_title, requisitionId: a.requisition_id, status: a.status })),
-          });
+          const strippedForModel = counterExtractAfterStrip(body, outcomeText(stripEmailBoilerplate(body)));
+          verdict = await withBatchConcurrency(() =>
+            classifyEmailEvent({
+              userId,
+              subject: em.subject || '',
+              sender: em.sender || '',
+              receivedAt: effectiveReceivedAt,
+              bodyText: strippedForModel,
+              bodySplit: Boolean(em.body_split),
+              priority: 'batch',
+              trackedApps: userApps
+                .filter((a) => !hintCompany || (a.company_name || '').toLowerCase().includes(hintCompany))
+                .slice(0, 8)
+                .map((a) => ({ companyName: a.company_name, jobTitle: a.job_title, requisitionId: a.requisition_id, status: a.status })),
+            }),
+          );
         } catch (err) {
           if (err instanceof ClassifierUnavailable) {
             geminiDown = true;
@@ -592,7 +646,7 @@ export class EmailContextAgent {
         result.geminiAnalyzed++;
         if (!verdict) { result.geminiDeferred++; continue; }
         if (!dryRun) {
-          await dbRun('UPDATE email_messages SET agent_analysis_json = ?, agent_analyzed_at = ?, parsed = 1 WHERE id = ?', [JSON.stringify(verdict), now, em.id]);
+          await dbRun('UPDATE email_messages SET agent_analysis_json = ?, agent_analyzed_at = ?, parsed = TRUE WHERE id = ? AND user_id = ?', [JSON.stringify(verdict), now, em.id, userId]);
         }
       }
 
@@ -601,7 +655,7 @@ export class EmailContextAgent {
       if (dryRun) continue;
 
       const company = verdict.company || (ruleAnalysis.companyName !== 'Unknown Company' ? ruleAnalysis.companyName : undefined);
-      const r = await applyEvidence(userId, {
+      const ev: Evidence = {
         source: 'agent',
         sourceId: em.id,
         event: verdict.event,
@@ -610,14 +664,18 @@ export class EmailContextAgent {
         requisitionId: verdict.jobId,
         threadId: em.thread_id || undefined,
         applicationId: undefined,
-        occurredAt: verdict.eventDate && verdict.eventDate <= em.received_at.slice(0, 10) ? `${verdict.eventDate}T12:00:00.000Z` : em.received_at,
-        appliedAt: verdict.appliedDate && verdict.appliedDate <= em.received_at.slice(0, 10) ? `${verdict.appliedDate}T12:00:00.000Z` : undefined,
+        occurredAt: verdict.eventDate && verdict.eventDate <= effectiveReceivedAt.slice(0, 10) ? `${verdict.eventDate}T12:00:00.000Z` : effectiveReceivedAt,
+        appliedAt: verdict.appliedDate && verdict.appliedDate <= effectiveReceivedAt.slice(0, 10) ? `${verdict.appliedDate}T12:00:00.000Z` : undefined,
         confidence: verdict.confidence,
         evidence: verdict.evidence.map((e) => e.text).join(' · '),
         reason: verdict.downgraded ? `${verdict.reason} [${verdict.downgraded}]` : verdict.reason,
         modelVersion: `${verdict.model}/${verdict.promptVersion}`,
         subject: em.subject,
-      });
+        internalDateSource: em.internal_date_source || 'gmail',
+        authTier: em.auth_tier || undefined,
+      };
+      const r = await applyEvidence(userId, { ...ev, sampleDropForAudit: false });
+      if (r.result === 'ignored' && verdict.confidence < REVIEW_CONFIDENCE) drops.push(ev); // the batch samples drops below
 
       if (r.result === 'review_required') { result.reviewQueued++; continue; }
       if (r.applicationId) {
@@ -640,6 +698,11 @@ export class EmailContextAgent {
           source,
         });
       }
+    }
+
+    const sampleCount = drops.length ? Math.max(1, Math.ceil(0.05 * drops.length)) : 0;
+    for (const ev of [...drops].sort(() => Math.random() - 0.5).slice(0, sampleCount)) {
+      await applyEvidence(userId, { ...ev, sampleDropForAudit: true });
     }
 
     console.log(

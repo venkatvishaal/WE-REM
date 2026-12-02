@@ -9,18 +9,18 @@ import { applyEvidence } from './evidence.service';
 import { certainPortalEvent, EventType } from '../domain/status';
 
 const PROFILE_DIR = path.resolve(__dirname, '../../data/portal-browser');
-const OPEN_STATUSES = `status NOT IN ('rejected', 'withdrawn', 'offer', 'inactive')`;
+const OPEN_STATUSES = `status NOT IN ('rejected', 'withdrawn', 'offer', 'role_closed', 'inactive')`;
 
 let busy: 'checking' | 'login' | null = null;
 
 // ── Status text → tracker status ───────────────────────────────
 // Only certain wording counts here. "Offer", "Interview" and "Closed" need context and are left alone.
 const STATUS_OF_EVENT: Partial<Record<EventType, string | null>> = {
-  REJECTION_RECEIVED: 'rejected', ROLE_CLOSED: 'inactive', APPLICATION_WITHDRAWN: 'withdrawn',
+  REJECTION_RECEIVED: 'rejected', ROLE_CLOSED: 'role_closed', APPLICATION_WITHDRAWN: 'withdrawn',
   PROCESS_ON_HOLD: 'on_hold', APPLICATION_UNDER_REVIEW: 'under_review', APPLICATION_SUBMITTED: null,
 };
 const EVENT_OF_STATUS: Record<string, EventType> = {
-  rejected: 'REJECTION_RECEIVED', inactive: 'ROLE_CLOSED', withdrawn: 'APPLICATION_WITHDRAWN',
+  rejected: 'REJECTION_RECEIVED', role_closed: 'ROLE_CLOSED', inactive: 'ROLE_CLOSED', withdrawn: 'APPLICATION_WITHDRAWN',
   on_hold: 'PROCESS_ON_HOLD', under_review: 'APPLICATION_UNDER_REVIEW',
 };
 

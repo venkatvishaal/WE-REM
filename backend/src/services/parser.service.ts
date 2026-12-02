@@ -19,6 +19,7 @@ import {
 import { dbRun, dbGet, dbAll } from '../db/database';
 import { applyEvidence, EvidenceResult, GENERIC_TITLE } from './evidence.service';
 import { EventType } from '../domain/status';
+import type { MailAuthTier } from './mail-auth.service';
 
 export interface ParsedApplication {
   companyName: string;
@@ -513,6 +514,7 @@ export async function upsertApplication(
   parsed: ParsedApplication,
   emailMessageId: string,
   threadId?: string,
+  opts: { internalDateSource?: 'gmail' | 'imap' | 'ingest'; authTier?: MailAuthTier } = {},
 ): Promise<UpsertResult> {
   const r = await applyEvidence(userId, {
     source: 'email',
@@ -530,6 +532,8 @@ export async function upsertApplication(
     subject: parsed.subject,
     rawStatus: parsed.statusHint,
     evidence: parsed.subject,
+    internalDateSource: opts.internalDateSource,
+    authTier: opts.authTier,
   });
   return {
     applicationId: r.applicationId,
@@ -544,7 +548,7 @@ export async function upsertApplication(
 // ── Reparse one user's stored emails ───────────────────────────
 export async function reparseStoredEmails(userId: string, onlyUnparsed = false): Promise<{ total: number; parsed: number; appsCreated: number; appsUpdated: number }> {
   const emails = await dbAll<any>(
-    `SELECT * FROM email_messages WHERE user_id = ? ${onlyUnparsed ? 'AND parsed = 0' : ''} ORDER BY received_at ASC`,
+    `SELECT * FROM email_messages WHERE user_id = ? ${onlyUnparsed ? 'AND parsed = FALSE' : ''} ORDER BY COALESCE(internal_date, received_at) ASC`,
     [userId],
   );
   let parsedCount = 0;
@@ -552,13 +556,17 @@ export async function reparseStoredEmails(userId: string, onlyUnparsed = false):
   let appsUpdated = 0;
 
   for (const email of emails) {
+    const assembledBody = email.body_split && email.body_tail
+      ? `${email.body_text || ''}\n⟦TRUNCATED⟧\n${email.body_tail}`
+      : (email.body_text || '');
     const rawMsg: RawGmailMessage = {
       id: email.gmail_message_id,
       threadId: email.thread_id || '',
       subject: email.subject,
       sender: email.sender,
-      receivedAt: email.received_at,
-      bodyText: email.body_text || '',
+      receivedAt: email.internal_date || email.received_at,
+      internalDate: email.internal_date || email.received_at,
+      bodyText: assembledBody,
       bodyHtml: '',
       labelIds: [],
     };
@@ -566,14 +574,17 @@ export async function reparseStoredEmails(userId: string, onlyUnparsed = false):
     const parsed = parseEmail(rawMsg);
     if (parsed) {
       parsedCount++;
-      const result = await upsertApplication(userId, parsed, email.id, email.thread_id);
+      const result = await upsertApplication(userId, parsed, email.id, email.thread_id, {
+        internalDateSource: email.internal_date_source || 'gmail',
+        authTier: email.auth_tier || undefined,
+      });
       if (result.isNew) appsCreated++;
       else if (result.applicationId) appsUpdated++;
 
-      await dbRun('UPDATE email_messages SET parsed = 1, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, email.id, userId]);
+      await dbRun('UPDATE email_messages SET parsed = TRUE, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, email.id, userId]);
     } else {
-      // parsed = 1 means "processed"; non-application emails are not retried every sync
-      await dbRun('UPDATE email_messages SET parsed = 1 WHERE id = ? AND user_id = ?', [email.id, userId]);
+      // parsed = TRUE means "processed"; non-application emails are not retried every sync
+      await dbRun('UPDATE email_messages SET parsed = TRUE WHERE id = ? AND user_id = ?', [email.id, userId]);
     }
   }
 
@@ -603,6 +614,6 @@ export async function rebuildFromEmails(userId: string) {
   );
   await dbRun(`DELETE FROM review_items WHERE user_id = ? AND source = 'email' AND status = 'open'`, [userId]);
   await dbRun(`UPDATE applications SET first_response_at = NULL, last_response_type = NULL, last_response_at = NULL WHERE user_id = ?`, [userId]);
-  await dbRun(`UPDATE email_messages SET parsed = 0, application_id = NULL WHERE user_id = ?`, [userId]);
+  await dbRun(`UPDATE email_messages SET parsed = FALSE, application_id = NULL WHERE user_id = ?`, [userId]);
   return reparseStoredEmails(userId);
 }

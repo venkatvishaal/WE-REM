@@ -117,6 +117,11 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
                 <span className={`status-dot ${statusDot(application.status)}`} />
                 <span>{statusLabel(application.status)}</span>
               </span>
+              {Boolean(application.on_hold_flag) && (
+                <span className="status-badge" style={{ background: 'var(--surface-secondary)', color: 'var(--text-muted)' }}>
+                  On hold
+                </span>
+              )}
             </div>
             <h2 className="h2">{application.company_name}</h2>
             <div className="text-body" style={{ color: 'var(--text-secondary)' }}>
@@ -163,7 +168,7 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
             <DetailRow label="Interview Date" value={application.interview_at ? formatDate(application.interview_at) : null} />
             <DetailRow
               label={
-                application.status === 'inactive'
+                application.status === 'role_closed' || application.status === 'inactive'
                   ? 'Role Closed Date'
                   : application.status === 'withdrawn'
                   ? 'Withdrawn Date'

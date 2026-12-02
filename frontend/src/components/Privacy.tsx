@@ -24,13 +24,21 @@ export default function Privacy({ standalone = false }: { standalone?: boolean }
           change any email.
         </>)}
         {section('What we store', <>
-          For each job email: the subject, sender, date and the first 4 KB of its text, plus the applications, statuses
-          and timeline built from them. We also store your Google email address, your Gmail access token (encrypted with
-          AES-256), and your Telegram chat ID if you connect Telegram. Other emails are never stored.
+          For each matched job email, we store only: the <strong>subject</strong>, <strong>sender</strong>, server{' '}
+          <strong>internalDate timestamp</strong>, Gmail <strong>thread_id</strong>, bounded <strong>body slices</strong>{' '}
+          (up to 2 KB head + 2 KB tail), and extracted <strong>candidate portal URLs</strong> — plus the derived
+          applications (company, role title, requisition ID, statuses, timeline events, notes), encrypted OAuth/IMAP
+          credentials (AES-256-GCM), hashed per-device extension tokens, and your Telegram chat ID if connected. Other
+          emails are never stored.
         </>)}
         {section('Where it is stored', <>
-          In a Postgres database hosted by Neon, on servers in the cloud. Only this app can read it. We never sell,
-          share or send your data to anyone, and we use no ads or trackers.
+          In Postgres (hosted on Postgres/Neon in multi-user mode, or single-user local storage when self-hosted). Only
+          this application accesses your data. We never sell, share or use ads or trackers.
+        </>)}
+        {section('Access limits & verification status', <>
+          In unverified Google OAuth testing mode, Gmail direct sync is limited to 100 lifetime authorized users
+          prior to third-party CASA assessment. Alternatively, you may ingest emails via a personal forwarding address
+          or IMAP app password without granting full OAuth scopes.
         </>)}
         {section('Telegram alerts', <>
           If you connect Telegram, each new job email sends you a short message: the company, the role, the email

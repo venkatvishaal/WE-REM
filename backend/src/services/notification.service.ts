@@ -20,13 +20,45 @@ async function getEnabledChannels(userId: string): Promise<string[]> {
   return channels.length > 0 ? channels : ['in_app'];
 }
 
+const DEDUPE_WINDOW_MS = 12 * 3600 * 1000;
+
 export async function dispatch(userId: string, payload: NotificationPayload): Promise<void> {
+  const since = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
+  // 12.1 Dedupe identical alerts within a 12-hour window to curb notification noise
+  const recent = await dbGet<{ id: string }>(
+    `SELECT id FROM notifications WHERE user_id = ? AND type = ? AND title = ? AND COALESCE(application_id, '') = ? AND sent_at >= ? LIMIT 1`,
+    [userId, payload.type, payload.title, payload.applicationId || '', since],
+  );
+  if (recent) return;
+
   const channels = payload.channels || (await getEnabledChannels(userId));
   await dbRun(
     `INSERT INTO notifications (id, user_id, application_id, type, title, body, channels, read, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?)`,
     [generateId(), userId, payload.applicationId || null, payload.type, payload.title, payload.body, JSON.stringify(channels), new Date().toISOString()],
   );
+}
+
+/** 12.2 Sends a single coalesced Telegram digest when multiple updates arrive together. */
+export async function sendTelegramDigest(userId: string, items: Array<{ company: string; status: string; subject?: string }>): Promise<boolean> {
+  if (!items.length || (await getSetting(userId, 'notify_telegram')) !== 'true') return false;
+  if (items.length === 1) {
+    const it = items[0];
+    return sendTelegram(`[${it.status.toUpperCase()}] ${it.company}${it.subject ? `\n"${it.subject}"` : ''}`, await userChatId(userId));
+  }
+  const summary = items.slice(0, 8).map((i) => `• ${i.company}: ${i.status}`).join('\n');
+  const extra = items.length > 8 ? `\n...and ${items.length - 8} more` : '';
+  return sendTelegram(`Job Tracker Digest (${items.length} updates):\n${summary}${extra}`, await userChatId(userId));
+}
+
+/** 12.3 Retains application timeline history while compacting stale read notifications and sync logs. */
+export async function compactOldNotificationsAndLogs(userId: string, retainDays = 90): Promise<{ deletedNotifications: number; deletedSyncLogs: number }> {
+  const cutoff = new Date(Date.now() - retainDays * 24 * 3600 * 1000).toISOString();
+  const oldNotif = await dbGet<{ c: number }>(`SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read = TRUE AND sent_at < ?`, [userId, cutoff]);
+  const oldLogs = await dbGet<{ c: number }>(`SELECT COUNT(*) AS c FROM sync_log WHERE user_id = ? AND started_at < ?`, [userId, cutoff]);
+  await dbRun(`DELETE FROM notifications WHERE user_id = ? AND read = TRUE AND sent_at < ?`, [userId, cutoff]);
+  await dbRun(`DELETE FROM sync_log WHERE user_id = ? AND started_at < ?`, [userId, cutoff]);
+  return { deletedNotifications: oldNotif?.c ?? 0, deletedSyncLogs: oldLogs?.c ?? 0 };
 }
 
 export async function notifyStatusChange(userId: string, applicationId: string, companyName: string, jobTitle: string, previousStatus: string, newStatus: string): Promise<void> {
@@ -148,10 +180,10 @@ export async function notifyJobEmail(userId: string, company: string, jobTitle: 
 
 /** Gmail access expired (Testing mode does this every 7 days): one in-app note and one Telegram nudge per expiry. */
 export async function notifyReconnectNeeded(userId: string): Promise<void> {
-  const user = await dbGet<{ reconnect_reminded: number; telegram_chat_id: string | null }>(
+  const user = await dbGet<{ reconnect_reminded: boolean; telegram_chat_id: string | null }>(
     'SELECT reconnect_reminded, telegram_chat_id FROM users WHERE id = ?', [userId]);
   if (!user || user.reconnect_reminded) return;
-  await dbRun('UPDATE users SET reconnect_reminded = 1 WHERE id = ?', [userId]);
+  await dbRun('UPDATE users SET reconnect_reminded = TRUE WHERE id = ?', [userId]);
   await dispatch(userId, { type: 'error', title: 'Reconnect Gmail', body: 'Google ended Job Tracker\'s Gmail access (this happens every 7 days during testing). Open Job Tracker and click Reconnect Gmail.', channels: ['in_app'] });
   await sendTelegram('Job Tracker lost Gmail access (Google resets it every 7 days during testing). Open the app and click Reconnect Gmail to keep tracking.', user.telegram_chat_id);
 }

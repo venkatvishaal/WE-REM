@@ -15,7 +15,7 @@ const APP_SELECT = `SELECT a.*,
   (SELECT occurred_at FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview' ORDER BY occurred_at DESC LIMIT 1) AS interview_at,
   (SELECT COALESCE(description, title) FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview' ORDER BY occurred_at DESC LIMIT 1) AS interview_note,
   (SELECT COUNT(*) FROM timeline_events t WHERE t.application_id = a.id AND t.event_type = 'interview') AS interview_count,
-  (SELECT occurred_at FROM timeline_events t WHERE t.application_id = a.id AND t.event_type IN ('rejected', 'position_filled', 'inactive', 'withdrawn') ORDER BY occurred_at DESC LIMIT 1) AS rejected_at,
+  (SELECT occurred_at FROM timeline_events t WHERE t.application_id = a.id AND t.event_type IN ('rejected', 'role_closed', 'position_filled', 'inactive', 'withdrawn') ORDER BY occurred_at DESC LIMIT 1) AS rejected_at,
   ${days('a.first_response_at')} AS days_to_first_response,
   ${days('a.last_response_at')} AS days_to_last_response,
   ${days('now()')} AS days_since_applied,
@@ -114,12 +114,15 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
     return;
   }
 
-  // Status changes go through the evidence pipeline as an audited user correction
-  const newStatus = req.body.status !== undefined ? toStatus(String(req.body.status)) : undefined;
-  if (req.body.status !== undefined && !newStatus) {
+  // Status changes & sticky on_hold toggles go through the evidence pipeline as an audited user correction
+  const isLegacyOnHold = req.body.status === 'on_hold';
+  const newStatus = !isLegacyOnHold && req.body.status !== undefined ? toStatus(String(req.body.status)) : undefined;
+  if (!isLegacyOnHold && req.body.status !== undefined && !newStatus) {
     res.status(400).json({ error: `Unknown status "${req.body.status}"` });
     return;
   }
+  const onHoldToggle = req.body.on_hold_flag !== undefined ? Boolean(req.body.on_hold_flag) : (isLegacyOnHold ? true : undefined);
+  const appliedAtOverride = typeof req.body.applied_at === 'string' && req.body.applied_at.trim() ? req.body.applied_at.trim() : undefined;
 
   const allowedFields = ['company_name', 'job_title', 'requisition_id', 'portal_url', 'portal_tenant', 'location', 'job_type', 'salary_range', 'notes'];
   const setClauses: string[] = [];
@@ -131,7 +134,7 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
     }
   }
 
-  if (setClauses.length === 0 && !newStatus) {
+  if (setClauses.length === 0 && !newStatus && onHoldToggle === undefined && !appliedAtOverride) {
     res.status(400).json({ error: 'No valid fields to update' });
     return;
   }
@@ -143,13 +146,25 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
     await dbRun(`UPDATE applications SET ${setClauses.join(', ')} WHERE id = ? AND user_id = ?`, values);
   }
 
-  if (newStatus && newStatus !== existing.status) {
+  if ((newStatus && newStatus !== existing.status) || onHoldToggle !== undefined || appliedAtOverride) {
+    const targetStatus = newStatus || toStatus(existing.status) || 'applied';
     await applyEvidence(uid(req), {
-      source: 'user', sourceId: `user:${now}`, event: 'USER_CORRECTION', status: newStatus, applicationId: existing.id,
-      occurredAt: now, reason: `Changed by you from ${existing.status} to ${newStatus}`,
+      source: 'user',
+      sourceId: `user:${now}`,
+      event: 'USER_CORRECTION',
+      status: targetStatus,
+      appliedAt: appliedAtOverride,
+      onHold: onHoldToggle,
+      applicationId: existing.id,
+      occurredAt: now,
+      reason: newStatus && newStatus !== existing.status
+        ? `Changed by you from ${existing.status} to ${newStatus}`
+        : onHoldToggle !== undefined
+          ? `On-hold flag ${onHoldToggle ? 'set' : 'cleared'} by you`
+          : `Applied date updated by you`,
     });
     // An automatic status the user overrode becomes a lesson for that user's agent
-    if (existing.status_source && existing.status_source !== 'user') {
+    if (newStatus && newStatus !== existing.status && existing.status_source && existing.status_source !== 'user') {
       const last = await dbGet<{ description: string | null; evidence_excerpt: string | null; canonical_event: string | null }>(
         `SELECT description, evidence_excerpt, canonical_event FROM timeline_events WHERE application_id = ? AND source = ? ORDER BY occurred_at DESC LIMIT 1`,
         [existing.id, existing.status_source],
@@ -174,6 +189,89 @@ router.delete('/:id', ah(async (req: Request, res: Response) => {
   }
   await dbRun('DELETE FROM applications WHERE id = ? AND user_id = ?', [req.params.id, uid(req)]);
   res.json({ success: true });
+}));
+
+// ── POST /api/applications/:id/unmerge — Re-split merged cross-source apps (§28) ──
+router.post('/:id/unmerge', ah(async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const target = await ownApp(req);
+  if (!target) {
+    res.status(404).json({ error: 'Application not found' });
+    return;
+  }
+
+  let lineages: any[] = [];
+  try {
+    const parsed = JSON.parse(target.merged_from || '[]');
+    if (Array.isArray(parsed)) lineages = parsed;
+  } catch { /* ignore */ }
+
+  if (!lineages.length) {
+    res.status(400).json({ error: 'This application has no merged history to split' });
+    return;
+  }
+
+  const { dbTx } = await import('../db/database');
+  const { replayApplicationFromTimeline } = await import('../services/evidence.service');
+
+  const lastMerge = lineages[lineages.length - 1];
+  const remainingLineages = lineages.slice(0, -1);
+  const orig = lastMerge.originalApp;
+  const sourceIds: string[] = Array.isArray(lastMerge.sourceIds) ? lastMerge.sourceIds : [];
+  const emailIds: string[] = Array.isArray(lastMerge.emailIds) ? lastMerge.emailIds : [];
+  const snapshotIds: string[] = Array.isArray(lastMerge.snapshotIds) ? lastMerge.snapshotIds : [];
+  const now = new Date().toISOString();
+
+  await dbTx(async () => {
+    await dbRun(
+      `INSERT INTO applications
+        (id, user_id, company_name, job_title, requisition_id, portal_url, portal_tenant,
+         status, portal_verification_mode, location, job_type, salary_range, notes,
+         applied_at, applied_at_source, applied_at_precision, last_activity_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        orig.id, userId, orig.company_name, orig.job_title, orig.requisition_id || null,
+        orig.portal_url || null, orig.portal_tenant || null, orig.status || 'applied',
+        orig.portal_verification_mode || 'email_only', orig.location || null, orig.job_type || null,
+        orig.salary_range || null, orig.notes || null, orig.applied_at || now,
+        orig.applied_at_source || 'unknown', orig.applied_at_precision || 'unknown',
+        orig.last_activity_at || now, orig.created_at || now, now,
+      ],
+    );
+
+    if (sourceIds.length) {
+      const ph = sourceIds.map(() => '?').join(', ');
+      await dbRun(
+        `UPDATE timeline_events SET application_id = ? WHERE application_id = ? AND source_id IN (${ph})`,
+        [orig.id, target.id, ...sourceIds],
+      );
+    }
+    if (emailIds.length) {
+      const ph = emailIds.map(() => '?').join(', ');
+      await dbRun(
+        `UPDATE email_messages SET application_id = ? WHERE user_id = ? AND application_id = ? AND id IN (${ph})`,
+        [orig.id, userId, target.id, ...emailIds],
+      );
+    }
+    if (snapshotIds.length) {
+      const ph = snapshotIds.map(() => '?').join(', ');
+      await dbRun(
+        `UPDATE portal_snapshots SET application_id = ? WHERE application_id = ? AND id IN (${ph})`,
+        [orig.id, target.id, ...snapshotIds],
+      );
+    }
+
+    await dbRun(
+      `UPDATE applications SET merged_from = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+      [remainingLineages.length ? JSON.stringify(remainingLineages) : null, now, target.id, userId],
+    );
+
+    await replayApplicationFromTimeline(target.id, userId, { suppressNotifications: true });
+    await replayApplicationFromTimeline(orig.id, userId, { suppressNotifications: true });
+  });
+
+  res.json({ success: true, restoredApplicationId: orig.id, targetApplicationId: target.id });
 }));
 
 // ── GET /api/applications/:id/timeline ────────────────────────

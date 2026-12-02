@@ -135,8 +135,38 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
   const [reparseStatus, setReparseStatus] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<string | null>(null);
   const [extensionToken, setExtensionToken] = useState<string | null>(null);
+  const [pairingCode, setPairingCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [extTokens, setExtTokens] = useState<Array<{ id: string; device_id: string; label: string; issued_at: string; expires_at: string; revoked_at: string | null; last_used_at: string | null }>>([]);
+  const [ingestInfo, setIngestInfo] = useState<{ forwardingAddress: string; gmail: { verificationMode: string }; imap: { configured: boolean; host?: string; port?: number; username?: string } } | null>(null);
+  const [imapForm, setImapForm] = useState({ host: '', port: '993', username: '', password: '' });
   const [tokenCopied, setTokenCopied] = useState(false);
   const [generatingToken, setGeneratingToken] = useState(false);
+
+  const loadExtensionTokens = async () => {
+    try {
+      const [tokens, ingest] = await Promise.all([api.extension.listTokens(), api.ingest.status()]);
+      setExtTokens(tokens);
+      setIngestInfo(ingest);
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => { loadExtensionTokens(); }, []);
+
+  const handleGeneratePairingCode = async () => {
+    setGeneratingToken(true);
+    try {
+      setPairingCode(await api.extension.createPairCode('Chrome Extension'));
+    } catch (err: any) {
+      alert(err.message || 'Failed to generate pairing code');
+    } finally {
+      setGeneratingToken(false);
+    }
+  };
+
+  const handleRevokeExtensionToken = async (id: string) => {
+    await api.extension.revokeToken(id);
+    await loadExtensionTokens();
+  };
 
   const testTelegram = async () => {
     setTelegramStatus('Sending…');
@@ -268,11 +298,47 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
                 <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 14 }}>Connection Status</div>
                 <div className="text-caption" style={{ color: 'var(--text-secondary)' }}>
                   {authStatus ? `Read-only access to ${auth?.email || 'your Gmail'}` : 'Not connected'}
+                  {ingestInfo?.gmail?.verificationMode === 'testing_100_user_cap' ? ' · Unverified OAuth testing mode (100-user cap)' : ''}
                 </div>
               </div>
 
               {renderAuthAction()}
             </div>
+
+            {ingestInfo && (
+              <div style={{ paddingTop: 'var(--space-3)', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+                <div className="text-caption" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Alternative Email Gateways (No Restricted OAuth Required)
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', padding: '6px 10px', background: 'var(--surface-secondary)', borderRadius: 'var(--radius-sm)' }}>
+                  <span className="font-mono text-caption" style={{ color: 'var(--color-primary)' }}>
+                    Forwarding: {ingestInfo.forwardingAddress}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn btn-ghost btn-sm" onClick={() => navigator.clipboard.writeText(ingestInfo.forwardingAddress)}>
+                      <Copy size={12} /> Copy
+                    </button>
+                    <button className="btn btn-ghost btn-sm" onClick={async () => { const r = await api.ingest.rotateForwardToken(); setIngestInfo((p) => p ? { ...p, forwardingAddress: r.forwardingAddress } : p); }}>
+                      Rotate
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input className="input" style={{ maxWidth: 160, fontSize: 12 }} placeholder="IMAP host (imap.gmail.com)" value={imapForm.host} onChange={(e) => setImapForm((p) => ({ ...p, host: e.target.value }))} />
+                  <input className="input" style={{ maxWidth: 70, fontSize: 12 }} placeholder="993" value={imapForm.port} onChange={(e) => setImapForm((p) => ({ ...p, port: e.target.value }))} />
+                  <input className="input" style={{ maxWidth: 160, fontSize: 12 }} placeholder="Email username" value={imapForm.username} onChange={(e) => setImapForm((p) => ({ ...p, username: e.target.value }))} />
+                  <input className="input" type="password" style={{ maxWidth: 140, fontSize: 12 }} placeholder="App password" value={imapForm.password} onChange={(e) => setImapForm((p) => ({ ...p, password: e.target.value }))} />
+                  <button className="btn btn-secondary btn-sm" onClick={async () => { await api.ingest.saveImap({ ...imapForm, port: Number(imapForm.port) || 993 }); await loadExtensionTokens(); }}>
+                    Save IMAP
+                  </button>
+                  {ingestInfo.imap.configured && (
+                    <button className="btn btn-ghost btn-sm" onClick={async () => { await api.ingest.clearImap(); await loadExtensionTokens(); }}>
+                      Clear ({ingestInfo.imap.host})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {reparseStatus && (
               <div className="text-caption" style={{ color: 'var(--color-primary)', fontWeight: 500 }}>
@@ -348,18 +414,61 @@ export default function Settings({ auth }: { auth?: AuthStatus }) {
               <Puzzle size={18} style={{ color: 'var(--color-primary)' }} />
               <span className="card-title">Browser Extension (Universal Portal Sync)</span>
             </div>
-            <button
-              className="btn btn-secondary btn-sm"
-              disabled={generatingToken}
-              onClick={handleGenerateExtensionToken}
-            >
-              <Key size={14} /> {extensionToken ? 'Regenerate Token' : 'Generate Token'}
-            </button>
+            <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={generatingToken}
+                onClick={handleGeneratePairingCode}
+              >
+                <Key size={14} /> Pair New Device
+              </button>
+              <button
+                className="btn btn-secondary btn-sm"
+                disabled={generatingToken}
+                onClick={async () => { await handleGenerateExtensionToken(); await loadExtensionTokens(); }}
+              >
+                <Key size={14} /> {extensionToken ? 'Regenerate Token' : 'Manual Token'}
+              </button>
+            </div>
           </div>
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
             <div className="text-caption" style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Sync silent status updates directly from your browser tabs on <strong>Amazon, Google, Microsoft, Qualcomm, Workday, SmartRecruiters, Greenhouse, Lever, Ashby, iCIMS</strong> and any custom company portals without storing passwords.
+              Sync silent status updates directly from your browser tabs on <strong>Workday, Greenhouse, Lever, SmartRecruiters, Ashby, iCIMS, Jobvite, Taleo, BambooHR, Workable, Oracle, SuccessFactors, BrassRing, LinkedIn</strong> and opt-in custom portals without storing passwords.
             </div>
+
+            {pairingCode && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: 'var(--space-2) var(--space-3)', background: 'var(--surface-secondary)', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-primary)' }}>
+                <div>
+                  <div className="text-caption" style={{ color: 'var(--text-muted)' }}>1-Time Pairing Code (valid 10 min)</div>
+                  <div className="font-mono" style={{ fontSize: 16, fontWeight: 700, color: 'var(--color-primary)', letterSpacing: 2 }}>{pairingCode.code}</div>
+                </div>
+                <button className="btn btn-ghost btn-sm" onClick={() => navigator.clipboard.writeText(pairingCode.code)}>
+                  <Copy size={14} /> Copy Code
+                </button>
+              </div>
+            )}
+
+            {extTokens.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="text-caption" style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Connected Devices</div>
+                {extTokens.map((t) => (
+                  <div key={t.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, padding: '6px 10px', background: 'var(--surface-secondary)', borderRadius: 'var(--radius-sm)', opacity: t.revoked_at ? 0.5 : 1 }}>
+                    <div>
+                      <span style={{ fontWeight: 600 }}>{t.label}</span>
+                      <span className="font-mono" style={{ color: 'var(--text-muted)', marginLeft: 8 }}>{t.device_id.slice(0, 14)}</span>
+                      <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>
+                        {t.revoked_at ? 'Revoked' : t.last_used_at ? `Last used ${new Date(t.last_used_at).toLocaleDateString()}` : `Issued ${new Date(t.issued_at).toLocaleDateString()}`}
+                      </span>
+                    </div>
+                    {!t.revoked_at && (
+                      <button className="btn btn-ghost btn-sm" style={{ color: 'var(--status-rejected)' }} onClick={() => handleRevokeExtensionToken(t.id)}>
+                        Revoke
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {extensionToken && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', padding: 'var(--space-2) var(--space-3)', background: 'var(--surface-secondary)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>

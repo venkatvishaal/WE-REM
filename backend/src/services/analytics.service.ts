@@ -24,7 +24,7 @@ export interface TrendPoint {
 
 const daysAgo = (n: number) => new Date(Date.now() - n * 24 * 3600 * 1000).toISOString();
 
-export async function getStats(userId: string): Promise<ApplicationStats> {
+export async function getStats(userId: string, opts: { includeAck?: boolean } = {}): Promise<ApplicationStats> {
   const byStatus: Record<string, number> = {};
   for (const row of await dbAll<{ status: string; count: number }>(
     'SELECT status, COUNT(*) AS count FROM applications WHERE user_id = ? GROUP BY status', [userId])) {
@@ -33,19 +33,24 @@ export async function getStats(userId: string): Promise<ApplicationStats> {
   const total = Object.values(byStatus).reduce((a, b) => a + b, 0);
 
   const activeCount = (byStatus['applied'] || 0) + (byStatus['acknowledged'] || 0) +
-    (byStatus['under_review'] || 0) + (byStatus['interview'] || 0) + (byStatus['assessment'] || 0);
+    (byStatus['under_review'] || 0) + (byStatus['moved_forward'] || 0) +
+    (byStatus['interview'] || 0) + (byStatus['assessment'] || 0);
+
+  // 3.4 Exclude email_ack from analytics response timing & rate by default
+  const ackClause = opts.includeAck ? '' : ` AND COALESCE(applied_at_source, '') != 'email_ack'`;
 
   // A "response" is a real company reply (not an automated acknowledgement)
   const responsesByType = { accepted: 0, moved_forward: 0, interview: 0, rejected: 0, none: 0 };
   for (const row of await dbAll<{ t: string | null; count: number }>(
-    'SELECT last_response_type AS t, COUNT(*) AS count FROM applications WHERE user_id = ? GROUP BY last_response_type', [userId])) {
+    `SELECT last_response_type AS t, COUNT(*) AS count FROM applications WHERE user_id = ?${ackClause} GROUP BY last_response_type`, [userId])) {
     responsesByType[(row.t || 'none') as keyof typeof responsesByType] = row.count;
   }
-  const responded = total - responsesByType.none;
+  const nonAckTotal = Object.values(responsesByType).reduce((a, b) => a + b, 0);
+  const responded = nonAckTotal - responsesByType.none;
 
   const row = await dbGet<{ avg: number | null; week: number; month: number }>(
     `SELECT
-       AVG(CASE WHEN first_response_at IS NOT NULL
+       AVG(CASE WHEN first_response_at IS NOT NULL${ackClause}
                 THEN GREATEST(0, EXTRACT(EPOCH FROM (first_response_at::timestamptz - applied_at::timestamptz)) / 86400) END) AS avg,
        COUNT(*) FILTER (WHERE applied_at >= ?) AS week,
        COUNT(*) FILTER (WHERE applied_at >= ?) AS month
@@ -58,7 +63,7 @@ export async function getStats(userId: string): Promise<ApplicationStats> {
     interviewCount: byStatus['interview'] || 0,
     offerCount: byStatus['offer'] || 0,
     rejectionCount: byStatus['rejected'] || 0,
-    responseRate: total > 0 ? Math.round((responded / total) * 100) : 0,
+    responseRate: nonAckTotal > 0 ? Math.round((responded / nonAckTotal) * 100) : 0,
     avgDaysToResponse: Math.round(Number(row?.avg) || 0),
     responsesByType,
     thisWeek: row?.week ?? 0,

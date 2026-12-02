@@ -1,0 +1,34 @@
+{
+  "suite": "heldout",
+  "evalVersion": "eval-v2.1",
+  "promptVersion": "events-v4-2026-12-02",
+  "modelIds": [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite"
+  ],
+  "gitSha": "9e0bd3b",
+  "runAt": "2026-12-02T18:50:01.186Z",
+  "minTotalCases": 15,
+  "minAccuracy": 0.93,
+  "minMacroPrecision": 0.85,
+  "minMacroRecall": 0.85,
+  "maxFalseOffer": 0,
+  "maxFalseApplied": 0,
+  "maxFalseRejected": 0,
+  "maxAutoApplyFalsePositiveRate": 0.02,
+  "maxFlipRate": 0,
+  "maxKsDrift": 0.45,
+  "confidenceHistogram": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    15
+  ]
+}

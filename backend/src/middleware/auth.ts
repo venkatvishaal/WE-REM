@@ -10,7 +10,8 @@ declare global {
 }
 
 const SESSION_COOKIE = 'session';
-const SESSION_DAYS = 30;
+const SESSION_DAYS = 14;
+const SESSION_ROTATE_AFTER_SEC = 24 * 3600;
 const secure = () => process.env.NODE_ENV === 'production';
 
 function sessionSecret(): string {
@@ -27,21 +28,26 @@ export function readCookie(req: Request, name: string): string | undefined {
   return undefined;
 }
 
-export function setCookie(res: Response, name: string, value: string, maxAgeMs: number): void {
-  // Lax keeps the cookie on the redirect back from Google; HttpOnly keeps it away from page scripts
-  res.cookie(name, value, { httpOnly: true, sameSite: 'lax', secure: secure(), maxAge: maxAgeMs, path: '/' });
+export function setCookie(
+  res: Response,
+  name: string,
+  value: string,
+  maxAgeMs: number,
+  sameSite: 'strict' | 'lax' = 'strict',
+): void {
+  res.cookie(name, value, { httpOnly: true, sameSite, secure: secure(), maxAge: maxAgeMs, path: '/' });
 }
 
-export function startSession(res: Response, userId: string): void {
+export function startSession(res: Response, userId: string, sameSite: 'strict' | 'lax' = 'strict'): void {
   const token = jwt.sign({ sub: userId }, sessionSecret(), { expiresIn: `${SESSION_DAYS}d` });
-  setCookie(res, SESSION_COOKIE, token, SESSION_DAYS * 24 * 3600 * 1000);
+  setCookie(res, SESSION_COOKIE, token, SESSION_DAYS * 24 * 3600 * 1000, sameSite);
 }
 
 export function endSession(res: Response): void {
   res.clearCookie(SESSION_COOKIE, { path: '/' });
 }
 
-/** Sets req.userId from Bearer token or session cookie, or answers 401. */
+/** Sets req.userId from Bearer token or session cookie, rotating aging sessions (§11.5). */
 export async function requireUser(req: Request, res: Response, next: NextFunction): Promise<void> {
   // 1. Bearer token (browser extension): only for the extension's own routes, never the whole API
   const authHeader = req.headers.authorization;
@@ -58,10 +64,14 @@ export async function requireUser(req: Request, res: Response, next: NextFunctio
   // 2. Session cookie (Web application)
   const token = readCookie(req, SESSION_COOKIE);
   try {
-    const { sub } = jwt.verify(token || '', sessionSecret()) as { sub: string };
-    const user = await dbGet<{ id: string }>('SELECT id FROM users WHERE id = ?', [sub]);
+    const decoded = jwt.verify(token || '', sessionSecret()) as { sub: string; iat?: number };
+    const user = await dbGet<{ id: string }>('SELECT id FROM users WHERE id = ?', [decoded.sub]);
     if (!user) throw new Error('unknown user');
     req.userId = user.id;
+    // Rotate aging session cookies on active use with SameSite=Strict
+    if (decoded.iat && Math.floor(Date.now() / 1000) - decoded.iat >= SESSION_ROTATE_AFTER_SEC) {
+      startSession(res, user.id, 'strict');
+    }
     next();
   } catch {
     res.status(401).json({ error: 'Not signed in' });

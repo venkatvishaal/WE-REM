@@ -2,9 +2,27 @@
   "manifest_version": 3,
   "name": "Job Tracker - Portal Sync",
   "version": "1.0.0",
-  "description": "Automatically detect and sync job application statuses from any career portal to your Job Tracker.",
-  "permissions": ["activeTab", "storage", "scripting"],
-  "host_permissions": ["<all_urls>"],
+  "description": "Automatically detect and sync job application statuses from supported ATS career portals to your Job Tracker.",
+  "permissions": ["activeTab", "storage", "scripting", "alarms"],
+  "optional_permissions": ["cookies", "notifications"],
+  "host_permissions": [
+    "https://*.myworkdayjobs.com/*",
+    "https://*.myworkday.com/*",
+    "https://*.greenhouse.io/*",
+    "https://*.lever.co/*",
+    "https://*.smartrecruiters.com/*",
+    "https://*.ashbyhq.com/*",
+    "https://*.icims.com/*",
+    "https://*.jobvite.com/*",
+    "https://*.taleo.net/*",
+    "https://*.bamboohr.com/*",
+    "https://*.workable.com/*",
+    "https://*.oraclecloud.com/*",
+    "https://*.successfactors.com/*",
+    "https://*.brassring.com/*",
+    "https://*.linkedin.com/*"
+  ],
+  "optional_host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "dist/background/service-worker.js"
   },
@@ -19,11 +37,22 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "exclude_matches": [
-        "http://localhost/*",
-        "http://127.0.0.1/*",
-        "http://0.0.0.0/*"
+      "matches": [
+        "https://*.myworkdayjobs.com/*",
+        "https://*.myworkday.com/*",
+        "https://*.greenhouse.io/*",
+        "https://*.lever.co/*",
+        "https://*.smartrecruiters.com/*",
+        "https://*.ashbyhq.com/*",
+        "https://*.icims.com/*",
+        "https://*.jobvite.com/*",
+        "https://*.taleo.net/*",
+        "https://*.bamboohr.com/*",
+        "https://*.workable.com/*",
+        "https://*.oraclecloud.com/*",
+        "https://*.successfactors.com/*",
+        "https://*.brassring.com/*",
+        "https://*.linkedin.com/*"
       ],
       "js": ["dist/content/detector.js"],
       "run_at": "document_idle"
@@ -38,7 +67,23 @@
   "web_accessible_resources": [
     {
       "resources": ["popup/popup.html"],
-      "matches": ["<all_urls>"]
+      "matches": [
+        "https://*.myworkdayjobs.com/*",
+        "https://*.myworkday.com/*",
+        "https://*.greenhouse.io/*",
+        "https://*.lever.co/*",
+        "https://*.smartrecruiters.com/*",
+        "https://*.ashbyhq.com/*",
+        "https://*.icims.com/*",
+        "https://*.jobvite.com/*",
+        "https://*.taleo.net/*",
+        "https://*.bamboohr.com/*",
+        "https://*.workable.com/*",
+        "https://*.oraclecloud.com/*",
+        "https://*.successfactors.com/*",
+        "https://*.brassring.com/*",
+        "https://*.linkedin.com/*"
+      ]
     }
   ]
 }

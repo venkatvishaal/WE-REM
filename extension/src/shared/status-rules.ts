@@ -30,7 +30,7 @@ export function isNotAStatus(text: string): boolean {
 export const STATUS_RULES: StatusRule[] = [
   { pattern: /\b(not selected|no longer (?:under|being) consider\w*|not under consider\w*|not (?:been )?(?:shortlisted|offered)|unsuccessful|rejected|not moving forward|not proceed(?:ing)?|regret to inform|declined by (?:the )?(?:employer|company|recruiter))\b/i, status: 'rejected', label: 'Rejected', category: 'negative' },
   { pattern: /\b(withdrawn|withdrew|retracted)\b/i, status: 'withdrawn', label: 'Withdrawn', category: 'neutral' },
-  { pattern: /\b(position (?:has been )?filled|role (?:has been )?filled|job (?:is |has been )?closed|requisition (?:closed|cancell?ed)|posting (?:closed|expired)|job (?:no longer available|expired)|archived)\b/i, status: 'inactive', label: 'Role closed', category: 'neutral' },
+  { pattern: /\b(position (?:has been )?filled|role (?:has been )?filled|job (?:is |has been )?closed|requisition (?:closed|cancell?ed)|posting (?:closed|expired)|job (?:no longer available|expired)|archived)\b/i, status: 'role_closed', label: 'Role closed', category: 'neutral' },
   { pattern: /\b(on hold|paused|hiring (?:is )?(?:frozen|paused))\b/i, status: 'on_hold', label: 'On hold', category: 'neutral' },
   { pattern: /^(application )?(submitted|received|applied)( successfully)?$/i, status: 'applied', label: 'Applied', category: 'neutral' },
   { pattern: /^(in consideration|under (?:review|consideration)|in review|reviewing|being reviewed|screening)$/i, status: 'under_review', label: 'Under review', category: 'positive' },
@@ -58,6 +58,7 @@ export const STATUS_COLORS: Record<string, string> = {
   interview: '#F59E0B',
   assessment: '#EC4899',
   offer: '#10B981',
+  role_closed: '#9CA3AF',
   inactive: '#9CA3AF',
   on_hold: '#9CA3AF',
   rejected: '#EF4444',

@@ -20,6 +20,8 @@ import settingsRouter from './routes/settings';
 import reviewsRouter from './routes/reviews';
 import extensionRouter from './routes/extension';
 import agentRouter from './routes/agent';
+import ingestRouter, { handleForwardedEmailWebhook } from './routes/ingest';
+import { exchangePairingCode } from './services/portal-sync.service';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3001', 10);
@@ -48,7 +50,7 @@ app.get('/api/health', (_req, res) => {
 // Sign in (and reconnect) with Google. The state cookie blocks login-CSRF.
 app.get('/api/auth/gmail/url', (_req, res) => {
   const state = crypto.randomBytes(16).toString('hex');
-  setCookie(res, OAUTH_STATE_COOKIE, state, 10 * 60 * 1000);
+  setCookie(res, OAUTH_STATE_COOKIE, state, 10 * 60 * 1000, 'lax');
   res.json({ url: getAuthUrl(state) });
 });
 
@@ -64,7 +66,7 @@ app.get('/api/auth/gmail/callback', ah(async (req, res) => {
     const { email, tokens } = await exchangeCode(code);
     const userId = await upsertUser(email);
     await saveTokens(userId, tokens);
-    startSession(res, userId);
+    startSession(res, userId, 'lax');
     res.redirect(`${FRONTEND_URL}/?auth=success`);
     runGmailSync(userId).catch(console.error); // first sync right away
   } catch (err: any) {
@@ -77,6 +79,38 @@ app.post('/api/auth/logout', (_req, res) => {
   endSession(res);
   res.json({ success: true });
 });
+
+const pairRateBuckets = new Map<string, number[]>();
+const PAIR_IP_WINDOW_MS = 10 * 60_000;
+const PAIR_IP_LIMIT = 10;
+
+// One-time cross-origin pairing code exchange for the browser extension (§8.2, §29)
+app.post('/api/extension/pair', ah(async (req, res) => {
+  const ip = req.ip || 'unknown';
+  const nowMs = Date.now();
+  const recent = (pairRateBuckets.get(ip) || []).filter((ts) => nowMs - ts < PAIR_IP_WINDOW_MS);
+  if (recent.length >= PAIR_IP_LIMIT) {
+    res.setHeader('Retry-After', String(Math.ceil((PAIR_IP_WINDOW_MS - (nowMs - recent[0])) / 1000)));
+    res.status(429).json({ error: 'Too many pairing attempts from this IP. Try again later.' });
+    return;
+  }
+  recent.push(nowMs);
+  pairRateBuckets.set(ip, recent);
+
+  const { code, deviceId, label } = req.body || {};
+  const result = await exchangePairingCode(code, deviceId, label, {
+    ipAddress: ip,
+    userAgent: req.get('user-agent') || undefined,
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+}));
+
+// Forwarding-address webhook ingest (§6.1)
+app.post('/api/ingest/forward', ah(handleForwardedEmailWebhook));
 
 // Telegram calls this when someone messages the bot; the secret header proves it is Telegram
 app.post('/api/telegram/webhook', ah(async (req, res) => {
@@ -155,6 +189,7 @@ if (process.env.ENABLE_PORTAL_CHECKS === 'true') {
 }
 app.use('/api/extension', extensionRouter);
 app.use('/api/agent', agentRouter);
+app.use('/api/ingest', ingestRouter);
 
 // ── Built frontend (production: one service, one domain) ───────
 const FRONTEND_DIST = path.resolve(__dirname, '../../frontend/dist');

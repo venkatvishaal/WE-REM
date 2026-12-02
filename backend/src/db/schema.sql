@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS users (
   telegram_link_code  TEXT UNIQUE,
   last_synced_at      TEXT,
   sync_status         TEXT NOT NULL DEFAULT 'idle', -- idle | syncing | reconnect_needed
-  reconnect_reminded  INTEGER NOT NULL DEFAULT 0,
+  reconnect_reminded  BOOLEAN NOT NULL DEFAULT FALSE,
   created_at          TEXT NOT NULL DEFAULT iso_now()
 );
 
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS email_messages (
   sender              TEXT NOT NULL,
   received_at         TEXT NOT NULL,
   body_text           TEXT,
-  parsed              INTEGER NOT NULL DEFAULT 0,
+  parsed              BOOLEAN NOT NULL DEFAULT FALSE,
   agent_analysis_json TEXT,
   agent_analyzed_at   TEXT,
   created_at          TEXT NOT NULL DEFAULT iso_now(),
@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   title            TEXT NOT NULL,
   body             TEXT NOT NULL,
   channels         TEXT NOT NULL DEFAULT '["in_app"]',
-  read             INTEGER NOT NULL DEFAULT 0,
+  read             BOOLEAN NOT NULL DEFAULT FALSE,
   sent_at          TEXT NOT NULL DEFAULT iso_now()
 );
 
@@ -149,7 +149,7 @@ ALTER TABLE applications ADD COLUMN IF NOT EXISTS applied_at_source TEXT;     --
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS applied_at_precision TEXT;  -- exact | date | estimated | unknown
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS status_source TEXT;         -- email | agent | portal | user
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS status_at TEXT;             -- when the current status was set (by evidence time)
-ALTER TABLE applications ADD COLUMN IF NOT EXISTS needs_review INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS needs_review BOOLEAN NOT NULL DEFAULT FALSE;
 
 ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS canonical_event TEXT;
 ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS previous_status TEXT;
@@ -159,7 +159,7 @@ ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS evidence_excerpt TEXT;
 ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS confidence REAL;
 ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS reason TEXT;
 ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS model_version TEXT;
-ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS is_user_corrected INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE timeline_events ADD COLUMN IF NOT EXISTS is_user_corrected BOOLEAN NOT NULL DEFAULT FALSE;
 -- The same piece of evidence is recorded once per application
 CREATE UNIQUE INDEX IF NOT EXISTS uq_timeline_evidence
   ON timeline_events(application_id, source, source_id, canonical_event) WHERE source_id IS NOT NULL;
@@ -204,6 +204,5 @@ CREATE INDEX IF NOT EXISTS idx_feedback_user ON classification_feedback(user_id,
 -- ── One-time move of legacy status values to the canonical ones (idempotent) ──
 UPDATE applications SET status = CASE status
     WHEN 'acknowledged' THEN 'applied' WHEN 'screening' THEN 'under_review'
-    WHEN 'interviewed' THEN 'interview' WHEN 'position_filled' THEN 'inactive' ELSE status END
+    WHEN 'interviewed' THEN 'interview' WHEN 'position_filled' THEN 'role_closed' ELSE status END
   WHERE status IN ('acknowledged', 'screening', 'interviewed', 'position_filled');
-UPDATE applications SET last_response_type = 'closed' WHERE last_response_type = 'rejected' AND status = 'inactive';

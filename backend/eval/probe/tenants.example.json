@@ -1,0 +1,9 @@
+[
+  {
+    "tenant": "acme-workday",
+    "url": "https://acme.wd5.myworkdayjobs.com/en-US/External/userHome",
+    "cookieJar": [
+      { "name": "PLAY_SESSION", "value": "REPLACE_ME", "domain": "acme.wd5.myworkdayjobs.com", "path": "/", "secure": true, "httpOnly": true, "sameSite": "Lax" }
+    ]
+  }
+]

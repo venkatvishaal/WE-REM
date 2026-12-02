@@ -229,7 +229,27 @@ function runDetection() {
       // Extension context invalidated during reload
     }
     injectOverlay(lastDetection);
+  } else if (isLoginPage() && lastLoginUrl !== url) {
+    lastLoginUrl = url;
+    try {
+      if (chrome.runtime?.id) {
+        chrome.runtime.sendMessage({ type: 'LOGIN_PAGE', url }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    } catch {
+      // Extension context invalidated during reload
+    }
   }
+}
+
+let lastLoginUrl: string | null = null;
+
+/** A visible password field, or a sign-in URL: the portal session has expired. */
+function isLoginPage(): boolean {
+  const pw = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
+    .some(el => el.offsetParent !== null);
+  return pw || /\/(?:log-?in|sign-?in|logon|sso|auth)\b/i.test(location.pathname);
 }
 
 function makeEl<K extends keyof HTMLElementTagNameMap>(

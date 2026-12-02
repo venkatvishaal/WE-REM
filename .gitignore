@@ -8,3 +8,6 @@ backend/data/
 node_modules/
 dist/
 *.log
+# portal probe: real session cookies + per-tenant results
+backend/eval/probe/tenants.json
+backend/eval/probe/probe-results*.json

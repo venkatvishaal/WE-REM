@@ -5,7 +5,8 @@ import { ah, uid } from '../middleware/auth';
 const router = Router();
 
 router.get('/', ah(async (req: Request, res: Response) => {
-  res.json(await getStats(uid(req)));
+  const includeAck = req.query.includeAck === '1' || req.query.includeAck === 'true';
+  res.json(await getStats(uid(req), { includeAck }));
 }));
 
 router.get('/trends', ah(async (req: Request, res: Response) => {

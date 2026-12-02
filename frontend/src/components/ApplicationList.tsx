@@ -256,8 +256,13 @@ export default function ApplicationList() {
                     <td>
                       <span className="status-badge">
                         <span className={`status-dot ${statusDot(app.status)}`} />
-                        <span style={{ textTransform: 'capitalize' }}>{(app.status || 'applied').replace(/_/g, ' ')}</span>
+                        <span>{statusLabel(app.status)}</span>
                       </span>
+                      {Boolean(app.on_hold_flag) && (
+                        <span className="status-badge" style={{ marginLeft: 6, background: 'var(--surface-secondary)', color: 'var(--text-muted)' }}>
+                          On hold
+                        </span>
+                      )}
                     </td>
                     <td>
                       {(() => {

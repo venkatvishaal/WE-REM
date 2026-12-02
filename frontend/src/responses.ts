@@ -13,7 +13,8 @@ export const RESPONSE_META: Record<string, { label: string; color: string }> = {
   rejected: { label: 'Rejected', color: 'var(--status-rejected)' },
   position_filled: { label: 'Role closed', color: 'var(--text-muted)' },
   closed: { label: 'Role closed', color: 'var(--text-muted)' },
-  inactive: { label: 'Role closed', color: 'var(--text-muted)' },
+  role_closed: { label: 'Role closed', color: 'var(--text-muted)' },
+  inactive: { label: 'Inactive', color: 'var(--text-muted)' },
   under_review: { label: 'Under review', color: 'var(--status-screening)' },
   applied: { label: 'No response', color: 'var(--text-muted)' },
   none: { label: 'No response', color: 'var(--text-muted)' },
@@ -31,7 +32,7 @@ export function responseOfEvent(e: TimelineEvent): ResponseType | undefined {
   if (e.event_type === 'interview') return 'interview';
   if (e.event_type === 'assessment' || e.event_type === 'moved_forward' || e.event_type === 'under_review') return 'moved_forward';
   if (e.event_type === 'rejected') return 'rejected';
-  if (e.event_type === 'inactive' || e.event_type === 'position_filled') return 'closed';
+  if (e.event_type === 'role_closed' || e.event_type === 'inactive' || e.event_type === 'position_filled') return 'closed';
   if (e.event_type === 'status_change') {
     try {
       const to = JSON.parse(e.metadata || '{}').status_to;

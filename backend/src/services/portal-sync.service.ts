@@ -2,12 +2,12 @@
 // Certain wording is mapped by rules; anything that needs context ("Claim offer", "Offer", "Interview",
 // "In process") is judged by the agent with the card text; without the agent it waits in the review queue.
 import * as crypto from 'crypto';
-import { dbGet, dbRun } from '../db/database';
+import { dbAll, dbGet, dbRun } from '../db/database';
 import { generateId } from '../utils/crypto';
 import { formatTenantName } from '../utils/workday-patterns';
 import { notifyStatusChange, dispatch } from './notification.service';
-import { applyEvidence, Evidence, EvidenceResult, AUTO_APPLY_CONFIDENCE } from './evidence.service';
-import { certainPortalEvent, EventType, STATUS_LABELS, Status } from '../domain/status';
+import { applyEvidence, Evidence, EvidenceResult, queueReview, AUTO_APPLY_CONFIDENCE } from './evidence.service';
+import { certainPortalEvent, EventType, EVENT_TO_STATUS, isTerminal, STATUS_LABELS, Status } from '../domain/status';
 import { classifyPortalObservation, isGeminiEnabled, ClassifierUnavailable } from './gemini-classifier.service';
 
 // ── Types ──────────────────────────────────────────────────────
@@ -27,6 +27,8 @@ export interface ExtensionApplication {
   rejectedDate?: string;
   location?: string;
   portalUrl?: string;
+  /** 8.4 Exact vs heuristic column mapping confidence; non-exact holds extracted dates for review. */
+  headerConfidence?: 'exact' | 'inferred' | 'none';
 }
 
 export interface SyncPayload {
@@ -60,15 +62,34 @@ export function normalizePortalStatus(rawText: string): string | undefined {
   const ev = certainPortalEvent(rawText);
   if (ev === null) return 'not_a_status';
   if (!ev) return undefined;
-  return ({ REJECTION_RECEIVED: 'rejected', APPLICATION_WITHDRAWN: 'withdrawn', ROLE_CLOSED: 'inactive', PROCESS_ON_HOLD: 'on_hold',
-    APPLICATION_SUBMITTED: 'applied', APPLICATION_UNDER_REVIEW: 'under_review' } as Record<string, string>)[ev];
+  return ({
+    REJECTION_RECEIVED: 'rejected', APPLICATION_WITHDRAWN: 'withdrawn', ROLE_CLOSED: 'role_closed', PROCESS_ON_HOLD: 'on_hold',
+    APPLICATION_SUBMITTED: 'applied', APPLICATION_UNDER_REVIEW: 'under_review'
+  } as Record<string, string>)[ev];
 }
 
-/** Stable key of one observed row: same page + role + wording = same observation (sync is idempotent). */
-export function observationKey(payload: SyncPayload, app: ExtensionApplication): string {
+/**
+ * 8.5 Semantic key of one observed row: app/header identity + canonical event + date bucket.
+ * Wording tweaks that map to the same canonical event in the same date bucket dedupe cleanly;
+ * real milestone/status progressions produce new semantic observations.
+ */
+export function observationKey(
+  payload: SyncPayload,
+  app: ExtensionApplication,
+  canonicalEvent = 'STATUS_UNCLEAR',
+  appId?: string,
+): string {
   let host = '';
   try { host = new URL(app.portalUrl || payload.sourceUrl).host; } catch { /* keep empty */ }
-  const parts = [host, app.requisitionId || '', app.jobTitle.toLowerCase().replace(/\s+/g, ' ').trim(), app.statusRaw.trim().toLowerCase()];
+  const dateBucket =
+    parseDateToIsoDate(app.rejectedDate) ||
+    parseDateToIsoDate(app.interviewDate) ||
+    parseDateToIsoDate(app.movedForwardDate) ||
+    parseDateToIsoDate(app.updatedDate) ||
+    parseDateToIsoDate(app.appliedDate) ||
+    'undated';
+  const identity = appId || [host, app.requisitionId || '', app.jobTitle.toLowerCase().replace(/\s+/g, ' ').trim()].join('|');
+  const parts = [identity, canonicalEvent, dateBucket];
   return 'portal:' + crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 24);
 }
 
@@ -102,11 +123,34 @@ async function judgeStatus(userId: string, payload: SyncPayload, app: ExtensionA
   return { event: 'STATUS_UNCLEAR', reason: `Portal wording "${app.statusRaw}" needs a decision` };
 }
 
-/** One portal row → evidence events in date order (applied, interview/advance milestones, then the status). */
-async function rowToEvidence(userId: string, payload: SyncPayload, app: ExtensionApplication, company?: string): Promise<Evidence[]> {
-  const key = observationKey(payload, app);
-  const applied = parseDateToIsoTimestamp(app.appliedDate) || undefined;
-  const updated = parseDateToIsoTimestamp(app.updatedDate) || undefined;
+/** One portal row → evidence events in date order, enforcing headerConfidence gates on dates AND status (§8.4, §27). */
+async function rowToEvidence(
+  userId: string,
+  payload: SyncPayload,
+  app: ExtensionApplication,
+  company?: string,
+): Promise<{ evidence: Evidence[]; key: string; holdDatesForReview: boolean; gateStatusReason?: string; judged: Judged }> {
+  const judged = await judgeStatus(userId, payload, app);
+  const key = observationKey(payload, app, judged.event);
+  const conf = app.headerConfidence;
+  const datesUncertain = conf === 'inferred' || conf === 'none';
+  const hasExtractedDates = Boolean(
+    app.appliedDate || app.updatedDate || app.movedForwardDate || app.interviewDate || app.rejectedDate,
+  );
+  const holdDatesForReview = datesUncertain && hasExtractedDates;
+
+  const proposedStatus = EVENT_TO_STATUS[judged.event];
+  const isTerminalJudged = Boolean(proposedStatus && isTerminal(proposedStatus));
+  // 27 Gate status too: 'none' holds ALL status writes for Review; 'inferred' permits non-terminals but holds terminals
+  let gateStatusReason: string | undefined;
+  if (conf === 'none' && !judged.recordOnly) {
+    gateStatusReason = `Portal header confidence is "none" — status "${app.statusRaw}" held for Review`;
+  } else if (conf === 'inferred' && isTerminalJudged) {
+    gateStatusReason = `Terminal portal status "${app.statusRaw}" requires exact header confidence (got "inferred")`;
+  }
+
+  const applied = holdDatesForReview ? undefined : (parseDateToIsoTimestamp(app.appliedDate) || undefined);
+  const updated = holdDatesForReview ? undefined : (parseDateToIsoTimestamp(app.updatedDate) || undefined);
   const base = {
     source: 'portal' as const, company, jobTitle: app.jobTitle, requisitionId: app.requisitionId, location: app.location,
     portalUrl: app.portalUrl || payload.sourceUrl, portalTenant: payload.platform ? formatTenantName(payload.platform) : undefined,
@@ -114,24 +158,25 @@ async function rowToEvidence(userId: string, payload: SyncPayload, app: Extensio
   };
   const out: Evidence[] = [];
   if (applied) out.push({ ...base, sourceId: `${key}:applied`, event: 'APPLICATION_SUBMITTED', occurredAt: applied, evidence: `Applied ${app.appliedDate}` });
-  const moved = parseDateToIsoTimestamp(app.movedForwardDate);
+  const moved = holdDatesForReview ? undefined : parseDateToIsoTimestamp(app.movedForwardDate);
   if (moved) out.push({ ...base, sourceId: `${key}:moved`, event: 'STAGE_ADVANCED', occurredAt: moved, evidence: `Moved forward ${app.movedForwardDate}` });
-  const interview = parseDateToIsoTimestamp(app.interviewDate);
+  const interview = holdDatesForReview ? undefined : parseDateToIsoTimestamp(app.interviewDate);
   if (interview) out.push({ ...base, sourceId: `${key}:interview`, event: 'INTERVIEW_SCHEDULED', occurredAt: interview, evidence: `Interview ${app.interviewDate}` });
 
-  const judged = await judgeStatus(userId, payload, app);
-  const statusAt = (judged.event === 'REJECTION_RECEIVED' && parseDateToIsoTimestamp(app.rejectedDate)) || updated ||
+  const statusAt = (judged.event === 'REJECTION_RECEIVED' && !holdDatesForReview && parseDateToIsoTimestamp(app.rejectedDate)) || updated ||
     (judged.event === 'APPLICATION_SUBMITTED' ? applied : undefined) || new Date().toISOString();
-  if (!(judged.event === 'APPLICATION_SUBMITTED' && applied)) {
-    out.push({ ...base, sourceId: key, event: judged.event, occurredAt: statusAt, confidence: judged.confidence,
-      evidence: judged.evidence || app.statusRaw, reason: judged.reason, modelVersion: judged.modelVersion, recordOnly: judged.recordOnly });
+  if (!(judged.event === 'APPLICATION_SUBMITTED' && applied) && !gateStatusReason) {
+    out.push({
+      ...base, sourceId: key, event: judged.event, occurredAt: statusAt, confidence: judged.confidence,
+      evidence: judged.evidence || app.statusRaw, reason: judged.reason, modelVersion: judged.modelVersion, recordOnly: judged.recordOnly
+    });
   }
-  return out;
+  return { evidence: out, key, holdDatesForReview, gateStatusReason, judged };
 }
 
 /** Applies one portal row; returns the decisive result (the status event's, else the last one's). */
 async function applyRow(userId: string, payload: SyncPayload, app: ExtensionApplication, company?: string): Promise<{ r: EvidenceResult; key: string }> {
-  const evidence = await rowToEvidence(userId, payload, app, company);
+  const { evidence, key, holdDatesForReview, gateStatusReason, judged } = await rowToEvidence(userId, payload, app, company);
   let decisive: EvidenceResult = { result: 'ignored', statusChanged: false };
   let applicationId: string | undefined;
   let created = false;
@@ -142,13 +187,57 @@ async function applyRow(userId: string, payload: SyncPayload, app: ExtensionAppl
     if (r.result !== 'duplicate' || decisive.result === 'ignored') decisive = r;
   }
   if (created && decisive.result !== 'review_required') decisive = { ...decisive, result: 'created', applicationId };
-  const key = observationKey(payload, app);
+
+  if (gateStatusReason) {
+    const reviewId = await queueReview(
+      userId,
+      {
+        source: 'portal',
+        sourceId: `${key}#gated`,
+        event: judged.event,
+        company,
+        jobTitle: app.jobTitle,
+        requisitionId: app.requisitionId,
+        portalUrl: app.portalUrl || payload.sourceUrl,
+        rawStatus: app.statusRaw,
+        occurredAt: new Date().toISOString(),
+        appliedAt: parseDateToIsoTimestamp(app.appliedDate) || undefined,
+        evidence: judged.evidence || app.statusRaw,
+        reason: gateStatusReason,
+        applicationId,
+      },
+      'header_uncertain',
+      applicationId,
+    );
+    decisive = { result: 'review_required', applicationId, statusChanged: false, reviewId };
+  } else if (holdDatesForReview) {
+    await queueReview(
+      userId,
+      {
+        source: 'portal',
+        sourceId: `${key}#dates`,
+        event: 'USER_CORRECTION',
+        company,
+        jobTitle: app.jobTitle,
+        requisitionId: app.requisitionId,
+        portalUrl: app.portalUrl || payload.sourceUrl,
+        occurredAt: new Date().toISOString(),
+        appliedAt: parseDateToIsoTimestamp(app.appliedDate) || undefined,
+        evidence: [app.appliedDate && `Applied: ${app.appliedDate}`, app.updatedDate && `Updated: ${app.updatedDate}`, app.rejectedDate && `Rejected: ${app.rejectedDate}`].filter(Boolean).join(' · '),
+        reason: `Header mapping confidence is "${app.headerConfidence}" — confirm extracted portal dates`,
+        applicationId,
+      },
+      'header_uncertain',
+      applicationId,
+    );
+  }
+
   if (applicationId) {
     await dbRun(
       `INSERT INTO portal_snapshots (id, application_id, snapshot_data, verification_mode, status_detected, observation_key, captured_at)
        VALUES (?, ?, ?, 'extension', ?, ?, ?) ON CONFLICT DO NOTHING`,
-      [generateId(), applicationId, JSON.stringify({ statusRaw: app.statusRaw, statusElement: app.statusElement, sourceUrl: payload.sourceUrl }).slice(0, 2000),
-        decisive.newStatus || null, key, new Date().toISOString()],
+      [generateId(), applicationId, JSON.stringify({ statusRaw: app.statusRaw, statusElement: app.statusElement, sourceUrl: payload.sourceUrl, headerConfidence: app.headerConfidence }).slice(0, 2000),
+      decisive.newStatus || null, key, new Date().toISOString()],
     );
   }
   return { r: { ...decisive, applicationId: applicationId || decisive.applicationId }, key };
@@ -222,7 +311,7 @@ export function parseDateToIsoDate(rawDate?: string): string | null {
     if (!isNaN(d.getTime())) {
       return d.toISOString().slice(0, 10);
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -231,19 +320,138 @@ export function parseDateToIsoTimestamp(rawDate?: string): string | null {
   return isoDate ? new Date(`${isoDate}T12:00:00.000Z`).toISOString() : null;
 }
 
-// ── Extension API token management ──────────────────────────────
-export async function generateExtensionToken(userId: string): Promise<string> {
-  const token = `jt_ext_${generateId().replace(/-/g, '')}`;
+// ── Extension pairing & per-device API tokens (§8.2-8.3, §29) ────
+const TOKEN_TTL_DAYS = 90;
+const PAIRING_TTL_MS = 10 * 60 * 1000;
+const CROCKFORD_B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const hashToken = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
+
+function randomCrockfordCode(length = 8): string {
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) out += CROCKFORD_B32[bytes[i] % 32];
+  return out;
+}
+
+function normalizeCrockfordInput(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]/g, '')
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1');
+}
+
+export async function createPairingCode(userId: string, deviceId?: string, label?: string): Promise<{ code: string; expiresAt: string }> {
+  const code = randomCrockfordCode(8);
+  const codeHash = hashToken(code);
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();
   await dbRun(
-    `INSERT INTO settings (user_id, key, value, updated_at) VALUES (?, 'extension_token', ?, ?)
-     ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    [userId, token, new Date().toISOString()],
+    `INSERT INTO pairing_codes (code, code_hash, user_id, device_id, label, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    [codeHash, codeHash, userId, deviceId || null, label || 'Chrome Extension', expiresAt],
   );
-  return token;
+  return { code, expiresAt };
+}
+
+export async function issueExtensionTokenForDevice(
+  userId: string,
+  deviceId = 'default',
+  label = 'Chrome Extension',
+): Promise<{ id: string; token: string; deviceId: string; label: string; issuedAt: string; expiresAt: string }> {
+  const id = generateId();
+  const token = `jt_ext_${crypto.randomBytes(24).toString('hex')}`;
+  const issuedAt = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + TOKEN_TTL_DAYS * 24 * 3600 * 1000).toISOString();
+  await dbRun(
+    `INSERT INTO extension_tokens (id, user_id, device_id, label, token_hash, issued_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [id, userId, deviceId, label, hashToken(token), issuedAt, expiresAt],
+  );
+  return { id, token, deviceId, label, issuedAt, expiresAt };
+}
+
+export type PairingExchangeResult =
+  | { ok: true; token: string; userId: string; deviceId: string; issuedAt: string; expiresAt: string }
+  | { ok: false; status: 401 | 409; error: string };
+
+export async function exchangePairingCode(
+  code: string,
+  deviceId = 'chrome-ext',
+  label = 'Chrome Extension',
+  meta: { ipAddress?: string; userAgent?: string } = {},
+): Promise<PairingExchangeResult> {
+  const cleanCode = normalizeCrockfordInput(code);
+  if (!cleanCode) return { ok: false, status: 401, error: 'Invalid or expired pairing code' };
+  const codeHash = hashToken(cleanCode);
+  const now = new Date().toISOString();
+
+  // 29 Atomic single-use consume; logs IP and UA on redemption
+  const consumed = await dbGet<{ user_id: string; device_id: string | null; label: string | null }>(
+    `UPDATE pairing_codes
+     SET consumed_at = ?, used_at = ?, ip_address = ?, user_agent = ?
+     WHERE COALESCE(code_hash, code) = ? AND consumed_at IS NULL AND used_at IS NULL AND expires_at > ?
+     RETURNING user_id, device_id, label`,
+    [now, now, meta.ipAddress || null, (meta.userAgent || '').slice(0, 240) || null, codeHash, now],
+  );
+
+  if (!consumed) {
+    const existing = await dbGet<{ consumed_at: string | null; used_at: string | null }>(
+      `SELECT consumed_at, used_at FROM pairing_codes WHERE COALESCE(code_hash, code) = ?`,
+      [codeHash],
+    );
+    if (existing && (existing.consumed_at || existing.used_at)) {
+      return { ok: false, status: 409, error: 'Pairing code has already been redeemed' };
+    }
+    return { ok: false, status: 401, error: 'Invalid or expired pairing code' };
+  }
+
+  console.info(
+    `[ExtensionAuth] Pairing code redeemed for user=${consumed.user_id} device=${deviceId || consumed.device_id || 'chrome-ext'} ua="${(meta.userAgent || '').slice(0, 120)}"`,
+  );
+  const issued = await issueExtensionTokenForDevice(
+    consumed.user_id,
+    deviceId || consumed.device_id || 'chrome-ext',
+    label || consumed.label || 'Chrome Extension',
+  );
+  return { ok: true, ...issued, userId: consumed.user_id };
+}
+
+export async function generateExtensionToken(userId: string, deviceId = 'web-generated', label = 'Manual Token'): Promise<string> {
+  const issued = await issueExtensionTokenForDevice(userId, deviceId, label);
+  return issued.token;
+}
+
+export async function validateExtensionAuth(token: string): Promise<{ userId: string; deviceId: string; tokenId: string } | null> {
+  if (!token || !token.startsWith('jt_ext_')) return null;
+  const now = new Date().toISOString();
+  const row = await dbGet<{ id: string; user_id: string; device_id: string }>(
+    `SELECT id, user_id, device_id FROM extension_tokens WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?`,
+    [hashToken(token), now],
+  );
+  if (row) {
+    await dbRun(`UPDATE extension_tokens SET last_used_at = ? WHERE id = ?`, [now, row.id]).catch(() => { });
+    return { userId: row.user_id, deviceId: row.device_id, tokenId: row.id };
+  }
+  // Legacy fallback for pre-migration tokens in settings
+  const legacy = await dbGet<{ user_id: string }>(`SELECT user_id FROM settings WHERE key = 'extension_token' AND value = ?`, [token]);
+  return legacy ? { userId: legacy.user_id, deviceId: 'legacy', tokenId: 'legacy' } : null;
 }
 
 export async function validateExtensionToken(token: string): Promise<string | null> {
-  if (!token || !token.startsWith('jt_ext_')) return null;
-  const row = await dbGet<{ user_id: string }>(`SELECT user_id FROM settings WHERE key = 'extension_token' AND value = ?`, [token]);
-  return row?.user_id || null;
+  return (await validateExtensionAuth(token))?.userId || null;
+}
+
+export function listExtensionTokens(userId: string) {
+  return dbAll<{ id: string; device_id: string; label: string; issued_at: string; expires_at: string; revoked_at: string | null; last_used_at: string | null }>(
+    `SELECT id, device_id, label, issued_at, expires_at, revoked_at, last_used_at
+     FROM extension_tokens WHERE user_id = ? ORDER BY issued_at DESC`,
+    [userId],
+  );
+}
+
+export async function revokeExtensionToken(userId: string, tokenId: string): Promise<boolean> {
+  const existing = await dbGet<{ id: string }>(`SELECT id FROM extension_tokens WHERE id = ? AND user_id = ?`, [tokenId, userId]);
+  if (!existing) return false;
+  await dbRun(`UPDATE extension_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?`, [new Date().toISOString(), tokenId, userId]);
+  return true;
 }

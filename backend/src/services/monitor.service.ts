@@ -1,22 +1,43 @@
 import { dbGet, dbRun, dbAll } from '../db/database';
-import { fetchNewMessages } from './gmail.service';
+import { fetchMessagesByIds, fetchNewMessages } from './gmail.service';
 import { parseEmail, upsertApplication, reparseStoredEmails, stripHtml } from './parser.service';
 import { emailContextAgent } from './email-agent.service';
-import { isGeminiEnabled } from './gemini-classifier.service';
+import { BODY_HEAD_LIMIT, BODY_TAIL_LIMIT, isGeminiEnabled, reassembleEmailBody } from './gemini-classifier.service';
 import { notifyStatusChange, notifyActionRequired, notifySyncComplete, notifyError, notifyJobEmail, notifyReconnectNeeded, dispatch } from './notification.service';
 import { getSetting, setSetting } from './user.service';
 import { candidatePortalUrl } from '../utils/workday-patterns';
 import { generateId } from '../utils/crypto';
+import { gmailAuthFromHeaders, purgeExpiredRawAudit } from './mail-auth.service';
 
-const BODY_LIMIT = 4000;
 const running = new Set<string>(); // user IDs with a sync in progress
 const lastActiveSyncAttempt = new Map<string, number>(); // per-user cooldown for active-use syncs
 
-/** What we keep of an email: the first 4 KB of text plus any candidate-portal link (often only in the HTML). */
-export function storedBody(bodyText: string, bodyHtml: string): string {
-  const text = (bodyText || stripHtml(bodyHtml || '')).slice(0, BODY_LIMIT);
+/** 23 Redact PII (emails & phone numbers) BEFORE splitting so stored slices contain neither. */
+export function redactPiiBeforeStore(text: string): string {
+  return text
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]')
+    .replace(/(?:\+?\d[\d\s().-]{8,}\d)/g, '[phone]');
+}
+
+/** 4.4 / 23 Splits long redacted emails into first 2 KB (head) + last 2 KB (tail) so footer rejections are never truncated. */
+export function storedBodyParts(bodyText: string, bodyHtml: string): { head: string; tail: string | null; bodySplit: number } {
+  const fullRaw = bodyText || stripHtml(bodyHtml || '');
+  const full = redactPiiBeforeStore(fullRaw);
   const portal = candidatePortalUrl(bodyHtml || '');
-  return portal && !text.includes(portal) ? `${text}\n${portal}` : text;
+  if (full.length <= BODY_HEAD_LIMIT) {
+    const head = portal && !full.includes(portal) ? `${full}\n${portal}` : full;
+    return { head, tail: null, bodySplit: 0 };
+  }
+  const head = full.slice(0, BODY_HEAD_LIMIT);
+  const rawTail = full.slice(-BODY_TAIL_LIMIT);
+  const tail = portal && !head.includes(portal) && !rawTail.includes(portal) ? `${rawTail}\n${portal}` : rawTail;
+  return { head, tail, bodySplit: 1 };
+}
+
+/** Reassembled head+tail text preserved for callers expecting one string. */
+export function storedBody(bodyText: string, bodyHtml: string): string {
+  const parts = storedBodyParts(bodyText, bodyHtml);
+  return reassembleEmailBody(parts.head, parts.tail, parts.bodySplit);
 }
 
 // ── Gmail sync for one user ────────────────────────────────────
@@ -41,6 +62,32 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
     const existingRows = await dbAll<{ gmail_message_id: string }>('SELECT gmail_message_id FROM email_messages WHERE user_id = ?', [userId]);
     const existingIds = new Set(existingRows.map((r) => r.gmail_message_id));
 
+    // 4.10 Refetch any quarantined TOAST-damaged messages by gmail_message_id before processing
+    const damagedRows = await dbAll<{ id: string; gmail_message_id: string }>(
+      'SELECT id, gmail_message_id FROM email_messages WHERE user_id = ? AND body_damaged = TRUE AND body_lost = FALSE AND gmail_message_id IS NOT NULL LIMIT 25',
+      [userId],
+    );
+    if (damagedRows.length) {
+      const refetched = await fetchMessagesByIds(userId, damagedRows.map((d) => d.gmail_message_id));
+      const fetchedIds = new Set(refetched.map((m) => m.id));
+      for (const m of refetched) {
+        const parts = storedBodyParts(m.bodyText, m.bodyHtml);
+        await dbRun(
+          `UPDATE email_messages SET body_text = ?, body_tail = ?, body_split = ?, body_damaged = FALSE, internal_date = COALESCE(internal_date, ?) WHERE user_id = ? AND gmail_message_id = ?`,
+          [parts.head, parts.tail, Boolean(parts.bodySplit), m.internalDate || m.receivedAt, userId, m.id],
+        );
+      }
+      // 25 Survive missing refetch: mark absent Gmail IDs as body_lost=TRUE instead of retrying forever
+      for (const row of damagedRows) {
+        if (!fetchedIds.has(row.gmail_message_id)) {
+          await dbRun(
+            `UPDATE email_messages SET body_lost = TRUE, body_damaged = FALSE WHERE id = ? AND user_id = ?`,
+            [row.id, userId],
+          );
+        }
+      }
+    }
+
     const messages = await fetchNewMessages(userId, sinceHistoryId, 500, forceFull, existingIds);
     emailsFetched = messages.length;
 
@@ -50,10 +97,13 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
 
       if (!existingEmail) {
         emailMessageId = generateId();
+        const parts = storedBodyParts(msg.bodyText, msg.bodyHtml);
+        // Record-only: Gmail's delivery-time verdict; caps apply to forwarded ingest only.
+        const auth = gmailAuthFromHeaders(msg.authResults || []);
         await dbRun(
-          `INSERT INTO email_messages (id, user_id, gmail_message_id, thread_id, subject, sender, received_at, body_text, parsed)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (user_id, gmail_message_id) DO NOTHING`,
-          [emailMessageId, userId, msg.id, msg.threadId || null, msg.subject, msg.sender, msg.receivedAt, storedBody(msg.bodyText, msg.bodyHtml)],
+          `INSERT INTO email_messages (id, user_id, gmail_message_id, thread_id, subject, sender, received_at, internal_date, internal_date_source, auth_tier, dkim_result, arc_result, auth_result_json, body_text, body_tail, body_split, parsed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'gmail', ?, ?, ?, ?, ?, ?, ?, FALSE) ON CONFLICT (user_id, gmail_message_id) DO NOTHING`,
+          [emailMessageId, userId, msg.id, msg.threadId || null, msg.subject, msg.sender, msg.receivedAt, msg.internalDate || msg.receivedAt, auth.authTier, auth.dkimResult, auth.arcResult, JSON.stringify(auth.detail), parts.head, parts.tail, Boolean(parts.bodySplit)],
         );
       } else {
         emailMessageId = existingEmail.id;
@@ -63,8 +113,8 @@ export async function runGmailSync(userId: string, forceFull = false): Promise<{
         const parsed = parseEmail(msg);
         if (!parsed) continue;
         emailsParsed++;
-        const result = await upsertApplication(userId, parsed, emailMessageId, msg.threadId);
-        await dbRun('UPDATE email_messages SET parsed = 1, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, emailMessageId, userId]);
+        const result = await upsertApplication(userId, parsed, emailMessageId, msg.threadId, { internalDateSource: 'gmail' });
+        await dbRun('UPDATE email_messages SET parsed = TRUE, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?', [result.applicationId || null, emailMessageId, userId]);
         if (!result.applicationId) continue; // ignored, or waiting in the review queue
 
         const app = await dbGet<any>('SELECT company_name, job_title FROM applications WHERE id = ? AND user_id = ?', [result.applicationId, userId]);
@@ -165,6 +215,7 @@ export async function nextUserToSync(now = Date.now()): Promise<string | undefin
 }
 
 async function tick(): Promise<void> {
+  await purgeExpiredRawAudit().catch((err) => console.warn('[Monitor] raw audit purge failed:', err));
   const userId = await nextUserToSync();
   if (!userId) return;
   await runGmailSync(userId);

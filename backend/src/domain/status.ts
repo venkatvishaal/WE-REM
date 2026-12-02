@@ -2,15 +2,17 @@
 // Every status write in the backend goes through these, via evidence.service.ts.
 
 export const STATUSES = [
-  'discovered', 'applied', 'under_review', 'assessment', 'interview', 'moved_forward',
-  'offer', 'rejected', 'withdrawn', 'inactive', 'on_hold', 'unknown',
+  'discovered', 'applied', 'under_review', 'assessment', 'moved_forward', 'interview',
+  'offer', 'rejected', 'withdrawn', 'role_closed', 'inactive', 'unknown',
 ] as const;
 export type Status = (typeof STATUSES)[number];
 
+export type StatusClass = 'entry' | 'forward' | 'terminal';
+
 export const STATUS_LABELS: Record<Status, string> = {
   discovered: 'Discovered', applied: 'Applied', under_review: 'Under review', assessment: 'Assessment',
-  interview: 'Interview', moved_forward: 'Moved forward', offer: 'Offer', rejected: 'Rejected',
-  withdrawn: 'Withdrawn', inactive: 'Role closed', on_hold: 'On hold', unknown: 'Unknown',
+  moved_forward: 'Moved forward', interview: 'Interview', offer: 'Offer', rejected: 'Rejected',
+  withdrawn: 'Withdrawn', role_closed: 'Role closed', inactive: 'Inactive', unknown: 'Unknown',
 };
 
 export const EVENT_TYPES = [
@@ -40,8 +42,8 @@ export const EVENT_TO_STATUS: Record<EventType, Status | null> = {
   OFFER_DECLINED: 'withdrawn',
   REJECTION_RECEIVED: 'rejected',
   APPLICATION_WITHDRAWN: 'withdrawn',
-  ROLE_CLOSED: 'inactive',
-  PROCESS_ON_HOLD: 'on_hold',
+  ROLE_CLOSED: 'role_closed',
+  PROCESS_ON_HOLD: null, // side-state flag (on_hold_flag), never alters underlying forward status
   STATUS_UNCLEAR: null,
   USER_CORRECTION: null, // carries an explicit status
 };
@@ -53,7 +55,7 @@ export const EVENT_KEY: Record<EventType, string> = {
   ASSESSMENT_INVITED: 'assessment', ASSESSMENT_COMPLETED: 'assessment', INTERVIEW_INVITED: 'interview',
   INTERVIEW_SCHEDULED: 'interview', INTERVIEW_COMPLETED: 'interview', STAGE_ADVANCED: 'moved_forward',
   OFFER_RECEIVED: 'offer', OFFER_ACCEPTED: 'offer', OFFER_DECLINED: 'withdrawn', REJECTION_RECEIVED: 'rejected',
-  APPLICATION_WITHDRAWN: 'withdrawn', ROLE_CLOSED: 'inactive', PROCESS_ON_HOLD: 'on_hold',
+  APPLICATION_WITHDRAWN: 'withdrawn', ROLE_CLOSED: 'role_closed', PROCESS_ON_HOLD: 'on_hold',
   STATUS_UNCLEAR: 'status_change', USER_CORRECTION: 'status_change',
 };
 
@@ -66,7 +68,7 @@ export const PROGRESSION_EVENTS = new Set<EventType>([
 
 /** Old status values from before the canonical model. */
 export const STATUS_FROM_LEGACY: Record<string, Status> = {
-  acknowledged: 'applied', screening: 'under_review', interviewed: 'interview', position_filled: 'inactive',
+  acknowledged: 'applied', screening: 'under_review', interviewed: 'interview', position_filled: 'role_closed',
 };
 
 export function toStatus(value: string | null | undefined): Status | undefined {
@@ -86,57 +88,85 @@ export function responseTypeOf(status: Status | null): ResponseType | undefined 
     case 'interview': return 'interview';
     case 'under_review': case 'assessment': case 'moved_forward': return 'moved_forward';
     case 'rejected': return 'rejected';
-    case 'inactive': return 'closed';
+    case 'role_closed': case 'inactive': return 'closed';
     default: return undefined;
   }
 }
 
-// ── Transitions ────────────────────────────────────────────────
-const RANK: Record<Status, number> = {
-  unknown: -1, discovered: 0, applied: 1, under_review: 2, moved_forward: 3, assessment: 3,
-  interview: 4, on_hold: 2, offer: 6, rejected: 7, withdrawn: 7, inactive: 7,
+// ── Transitions (PRD v2.0 §2: class before rank) ─────────────────
+/** Explicit literal stage rank; never derived from array index order (§2.5). */
+export const RANK: Record<Status, number> = {
+  unknown: 0,
+  discovered: 1,
+  inactive: 1,
+  applied: 2,
+  under_review: 3,
+  moved_forward: 4,
+  assessment: 5,
+  interview: 6,
+  offer: 7,
+  rejected: 10,
+  withdrawn: 10,
+  role_closed: 10,
 };
-const TERMINAL = new Set<Status>(['rejected', 'withdrawn', 'inactive', 'offer']);
+
+const TERMINAL = new Set<Status>(['rejected', 'withdrawn', 'role_closed']);
+const ENTRY = new Set<Status>(['discovered', 'unknown', 'inactive']);
 export const isTerminal = (s: Status) => TERMINAL.has(s);
 
+export function statusClass(s: Status): StatusClass {
+  if (TERMINAL.has(s)) return 'terminal';
+  if (ENTRY.has(s)) return 'entry';
+  return 'forward';
+}
+
 /**
- * The status after applying `proposed`, which comes from an event at `eventAt`.
- * `statusAt` is when the current status was set. Rules (PRD 9):
- * - a user correction always wins;
- * - unknown/null never replaces a known state;
- * - an older (delayed) event never rolls the status back or closes a newer state; it may only move an active state forward;
- * - a closed state (rejected/withdrawn/inactive/offer) reopens only through a newer event:
- *   offer after anything; interview/assessment after rejected/inactive (new evidence); rejected/withdrawn after an offer;
- * - a newer event on an active state moves to the same or a later stage, a closing state or on_hold;
- *   assessment/interview always apply (later rounds); "under review" never undoes a later stage.
+ * Class-before-rank state resolution (PRD v2.0 §2.1-2.6):
+ * 1. Only USER_CORRECTION may exit a terminal (rejected/withdrawn/role_closed) or force arbitrary overrides.
+ * 2. Terminals are absorbing regardless of occurredAt (a stale-dated rejection never gets swallowed).
+ * 3. unknown is reachable only from discovered.
+ * 4. Inactive (went cold) is distinct from role_closed and reopens cleanly on forward/terminal evidence.
+ * 5. Inside the forward class, rank advances strictly monotonically.
  */
 export function nextStatus(
   current: Status,
   proposed: Status | null | undefined,
-  opts: { eventAt: string; statusAt?: string | null; isUser?: boolean },
+  opts: { eventAt?: string; statusAt?: string | null; isUser?: boolean } = {},
 ): Status {
-  if (!proposed || proposed === 'unknown') return current;
+  if (!proposed) return current;
   if (opts.isUser) return proposed;
   if (proposed === current) return current;
-  if (current === 'unknown' || current === 'discovered') return proposed;
 
-  const newer = !opts.statusAt || Date.parse(opts.eventAt) >= Date.parse(opts.statusAt);
+  // 2.4 Terminals lock against all non-user events
+  if (isTerminal(current)) return current;
 
-  if (!newer) {
-    // Delayed email: only fill in a missed forward step on an still-active application
-    return !isTerminal(current) && !isTerminal(proposed) && proposed !== 'on_hold' && RANK[proposed] > RANK[current] ? proposed : current;
+  // 2.2 Terminals absorb any non-terminal state regardless of occurredAt
+  if (isTerminal(proposed)) return proposed;
+
+  // 2.3 unknown is reachable only from discovered (unless USER_CORRECTION)
+  if (proposed === 'unknown') {
+    return current === 'discovered' ? 'unknown' : current;
   }
 
-  if (current === 'offer') return proposed === 'rejected' || proposed === 'withdrawn' ? proposed : current;
-  if (current === 'rejected' || current === 'inactive') {
-    return proposed === 'offer' || proposed === 'interview' || proposed === 'assessment' ? proposed : current;
+  // 2.6 inactive never overwrites forward progress or unknown automatically
+  if (proposed === 'inactive') {
+    return current === 'discovered' ? 'inactive' : current;
   }
-  if (current === 'withdrawn') return current;
-  if (current === 'on_hold') return proposed;
 
-  if (isTerminal(proposed) || proposed === 'on_hold') return proposed;
-  if (proposed === 'assessment' || proposed === 'interview') return proposed;
-  return RANK[proposed] >= RANK[current] ? proposed : current;
+  const curClass = statusClass(current);
+  const propClass = statusClass(proposed);
+
+  // Entry/dormant states yield immediately to any forward progression
+  if (curClass === 'entry') {
+    return propClass === 'forward' ? proposed : current;
+  }
+
+  // Both current and proposed are in forward class: evaluate rank strictly
+  if (propClass === 'forward') {
+    return RANK[proposed] > RANK[current] ? proposed : current;
+  }
+
+  return current;
 }
 
 // ── Portal wording: only the certain cases. Anything else needs the agent (context). ──
