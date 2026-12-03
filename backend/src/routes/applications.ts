@@ -1,8 +1,8 @@
 import { Router, Request, Response } from 'express';
-import { dbAll, dbGet, dbRun } from '../db/database';
+import { dbAll, dbGet, dbRun, dbTx } from '../db/database';
 import { generateId } from '../utils/crypto';
 import { ah, uid } from '../middleware/auth';
-import { applyEvidence, recordFeedback } from '../services/evidence.service';
+import { applyEvidence, recordFeedback, replayApplicationFromTimeline } from '../services/evidence.service';
 import { toStatus } from '../domain/status';
 
 const router = Router();
@@ -98,9 +98,11 @@ router.post('/', ah(async (req: Request, res: Response) => {
   );
 
   await dbRun(
-    `INSERT INTO timeline_events (id, application_id, event_type, source, title, occurred_at)
-     VALUES (?, ?, 'applied', 'manual', 'Application Submitted', ?)`,
-    [generateId(), id, appliedDate],
+    // canonical_event + new_status make the starting status replayable (undo, unmerge, review undo all replay);
+    // source 'manual' (not 'user') keeps undo-correction from ever removing the creation itself.
+    `INSERT INTO timeline_events (id, application_id, event_type, source, title, occurred_at, canonical_event, new_status)
+     VALUES (?, ?, 'applied', 'manual', 'Application Submitted', ?, 'USER_CORRECTION', ?)`,
+    [generateId(), id, appliedDate, toStatus(String(status)) || 'applied'],
   );
 
   res.status(201).json(await dbGet('SELECT * FROM applications WHERE id = ? AND user_id = ?', [id, uid(req)]));
@@ -171,7 +173,7 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
       );
       if (last) {
         await recordFeedback(uid(req), {
-          source: existing.status_source, text: [last.description, last.evidence_excerpt].filter(Boolean).join(' — ') || existing.company_name,
+          source: existing.status_source, sourceId: `user:${now}`, text: [last.description, last.evidence_excerpt].filter(Boolean).join(' — ') || existing.company_name,
           predicted: last.canonical_event || existing.status, actualStatus: newStatus,
         });
       }
@@ -182,6 +184,34 @@ router.patch('/:id', ah(async (req: Request, res: Response) => {
 }));
 
 // ── DELETE /api/applications/:id ───────────────────────────────
+// ── POST /api/applications/:id/undo-correction ─────────────────
+// A manual edit always wins and terminal statuses lock, so a misclick would otherwise be permanent.
+// Remove the latest manual correction (and the agent lesson it recorded), then re-derive from the timeline.
+router.post('/:id/undo-correction', ah(async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const own = await dbGet<{ id: string }>('SELECT id FROM applications WHERE id = ? AND user_id = ?', [req.params.id, userId]);
+  if (!own) {
+    res.status(404).json({ error: 'Application not found' });
+    return;
+  }
+  const last = await dbGet<{ id: string; source_id: string }>(
+    `SELECT id, source_id FROM timeline_events
+     WHERE application_id = ? AND source = 'user' AND canonical_event = 'USER_CORRECTION' AND source_id LIKE 'user:%'
+     ORDER BY occurred_at DESC, created_at DESC LIMIT 1`,
+    [own.id],
+  );
+  if (!last) {
+    res.status(404).json({ error: 'No manual change to undo' });
+    return;
+  }
+  await dbTx(async () => {
+    await dbRun('DELETE FROM timeline_events WHERE id = ?', [last.id]);
+    await dbRun('DELETE FROM classification_feedback WHERE user_id = ? AND source_id = ?', [userId, last.source_id]);
+    await replayApplicationFromTimeline(own.id, userId, { suppressNotifications: true });
+  });
+  res.json(await dbGet(`${APP_SELECT} WHERE a.id = ? AND a.user_id = ?`, [own.id, userId]));
+}));
+
 router.delete('/:id', ah(async (req: Request, res: Response) => {
   if (!(await ownApp(req))) {
     res.status(404).json({ error: 'Application not found' });

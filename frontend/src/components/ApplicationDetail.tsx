@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { ExternalLink, X, Trash2, Plus, Edit2, Check } from 'lucide-react';
+import { ExternalLink, X, Trash2, Plus, Edit2, Check, RotateCcw } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { api, type Application, type TimelineEvent } from '../api/client';
 import Timeline from './Timeline';
@@ -53,6 +53,8 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
   const [noteContent, setNoteContent] = useState('');
   const [addingNote, setAddingNote] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Only offered right after a manual save: a misclick is otherwise permanent (manual edits win, terminals lock)
+  const [canUndo, setCanUndo] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
@@ -67,6 +69,20 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
       const updated = await api.applications.update(application.id, { status: editStatus });
       onUpdate(updated);
       setEditing(false);
+      setCanUndo(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUndo = async () => {
+    setSaving(true);
+    try {
+      const restored = await api.applications.undoCorrection(application.id);
+      onUpdate(restored);
+      setEditStatus(restored.status);
+      setCanUndo(false);
+      setTimeline(await api.applications.timeline(application.id));
     } finally {
       setSaving(false);
     }
@@ -206,9 +222,16 @@ export default function ApplicationDetail({ application, onClose, onUpdate, onDe
                 </button>
               </div>
             ) : (
-              <button className="btn btn-ghost btn-sm" onClick={() => setEditing(true)}>
-                <Edit2 size={14} /> Change Status
-              </button>
+              <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+                {canUndo && (
+                  <button className="btn btn-secondary btn-sm" onClick={handleUndo} disabled={saving}>
+                    <RotateCcw size={14} /> Undo
+                  </button>
+                )}
+                <button className="btn btn-ghost btn-sm" onClick={() => setEditing(true)}>
+                  <Edit2 size={14} /> Change Status
+                </button>
+              </div>
             )}
           </div>
 

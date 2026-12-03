@@ -57,6 +57,17 @@ const app = require('../index').default;
   assert.strictEqual((await call(A, 'GET', `/api/applications/${bApp.id}`)).status, 404);
   assert.deepStrictEqual((await call(A, 'GET', `/api/applications/${bApp.id}/timeline`)).json, []);
   assert.strictEqual((await call(A, 'PATCH', `/api/applications/${bApp.id}`, { status: 'rejected' })).status, 404);
+
+  // Undo a misclicked manual status: the terminal lock no longer blocks the true later signal
+  const startStatus = (await call(A, 'GET', `/api/applications/${aApp.id}`)).json.status;
+  assert.strictEqual((await call(A, 'PATCH', `/api/applications/${aApp.id}`, { status: 'rejected' })).json.status, 'rejected');
+  assert.strictEqual((await call(B, 'POST', `/api/applications/${aApp.id}/undo-correction`)).status, 404, 'cannot undo another user\'s edit');
+  const undone = await call(A, 'POST', `/api/applications/${aApp.id}/undo-correction`);
+  assert.strictEqual(undone.status, 200);
+  assert.strictEqual(undone.json.status, startStatus, 'undo restores the status the timeline implies');
+  const { applyEvidence } = require('./evidence.service');
+  await applyEvidence(A, { source: 'agent', sourceId: 'undo-later', event: 'INTERVIEW_INVITED', applicationId: aApp.id, occurredAt: new Date().toISOString(), confidence: 0.99 });
+  assert.strictEqual((await call(A, 'GET', `/api/applications/${aApp.id}`)).json.status, 'interview', 'a real later event applies after the undo');
   assert.strictEqual((await call(A, 'POST', `/api/applications/${bApp.id}/notes`, { content: 'hi' })).status, 404);
   assert.strictEqual((await call(A, 'DELETE', `/api/applications/${bApp.id}`)).status, 404);
   assert.strictEqual((await call(A, 'GET', '/api/stats')).json.total, 1);

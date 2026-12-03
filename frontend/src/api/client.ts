@@ -181,6 +181,7 @@ export const api = {
     update: (id: string, data: Partial<Application>) =>
       request<Application>(`/applications/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
     delete: (id: string) => request(`/applications/${id}`, { method: 'DELETE' }),
+    undoCorrection: (id: string) => request<Application>(`/applications/${id}/undo-correction`, { method: 'POST' }),
     unmerge: (id: string) => request<{ success: boolean; restoredApplicationId: string }>(`/applications/${id}/unmerge`, { method: 'POST' }),
     timeline: (id: string) => request<TimelineEvent[]>(`/applications/${id}/timeline`),
     addNote: (id: string, content: string) =>
