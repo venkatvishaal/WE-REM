@@ -1,0 +1,16 @@
+From: =?ISO-8859-1?Q?Ressources_Humaines?= <careers@company.com>
+To: me@example.org
+Subject: Votre candidature
+Date: Thu, 03 Dec 2026 14:02:11 +0100
+Message-ID: <a1b2c3.iso@company.com>
+X-Mailer: Legacy ATS 4.2
+X-Very-Long-Header: segment-one segment-two segment-three segment-four segment-five
+	segment-six segment-seven
+MIME-Version: 1.0
+Content-Type: text/plain; charset=ISO-8859-1
+Content-Transfer-Encoding: 8bit
+
+Madame, Monsieur,
+
+Nous avons le regret de vous informer que votre candidature n'a pas été retenue.
+Cordialement, l'équipe RH

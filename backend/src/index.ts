@@ -40,7 +40,9 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json());
+// The forwarding webhook carries raw MIME (up to 1 MB, plus text/html copies), so it gets its own larger parser below.
+const jsonBody = express.json();
+app.use((req, res, next) => (req.path === '/api/ingest/forward' ? next() : jsonBody(req, res, next)));
 
 // ── Public routes ──────────────────────────────────────────────
 app.get('/api/health', (_req, res) => {
@@ -110,7 +112,7 @@ app.post('/api/extension/pair', ah(async (req, res) => {
 }));
 
 // Forwarding-address webhook ingest (§6.1)
-app.post('/api/ingest/forward', ah(handleForwardedEmailWebhook));
+app.post('/api/ingest/forward', express.json({ limit: '4mb' }), ah(handleForwardedEmailWebhook));
 
 // Telegram calls this when someone messages the bot; the secret header proves it is Telegram
 app.post('/api/telegram/webhook', ah(async (req, res) => {
@@ -201,6 +203,11 @@ if (fs.existsSync(FRONTEND_DIST)) {
 // Async route errors (Express 4 doesn't catch rejected promises on its own)
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('[Server] Error:', err?.message || err);
+  // body-parser marks its client errors (413 too large, 400 bad JSON) as safe to expose; everything else stays a 500
+  if (err?.expose && err.status >= 400 && err.status < 500) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
   res.status(500).json({ error: 'Something went wrong' });
 });
 

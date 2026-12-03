@@ -1,6 +1,8 @@
 // Mail-auth tier self-check: real DKIM/ARC crypto via mailauth, keys generated per run, stub DNS (no network).
 import * as assert from 'assert';
 import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import { dkimSign, sealMessage } from 'mailauth';
 import { arcAccepted, gmailAuthFromHeaders, verifyRawMessage } from './mail-auth.service';
 
@@ -62,7 +64,7 @@ async function main() {
   // Forwarded copy whose body was rewritten (DKIM breaks) and resealed by an allowlisted hop with oda=1 -> low
   const forwarded = base.replace('Unfortunately', 'Fwd: Unfortunately');
   const googleSealed = await seal(forwarded, 'google.com', 'arc', keys.google.pem, AAR_ODA);
-  assert.strictEqual(await tierOf(googleSealed), 'low', 'allowlisted sealer + oda=1 -> low');
+  assert.strictEqual(await tierOf(googleSealed), 'medium', 'trusted ARC (allowlisted sealer, oda=1) -> medium');
 
   assert.strictEqual(await tierOf(await seal(forwarded, 'attacker.com', 'a1', keys.attacker.pem, AAR_ODA)), 'lowest', 'forged ARC through attacker domain -> lowest');
   assert.strictEqual(await tierOf(await seal(forwarded, 'google.com', 'arc', keys.attacker.pem, AAR_ODA)), 'lowest', 'd=google.com sealed with the wrong key -> lowest');
@@ -76,6 +78,40 @@ async function main() {
   const gapped = googleSealed.replace(/i=1;/g, 'i=3;');
   assert.strictEqual(arcAccepted(gapped, 'pass').ok, false, 'instance gap rejected by policy');
   assert.strictEqual(await tierOf(gapped), 'lowest', 'instance gap -> lowest');
+
+  // 25 DKIM-Signature fields: mailauth verifies 20 and returns `neutral` for the rest; the newest AMS is exempt from that cap
+  const many = await dkimSign(base, { signatureData: Array.from({ length: 25 }, () => ({ signingDomain: 'company.com', selector: 's1', privateKey: keys.company.pem })) });
+  const manySealed = await seal(many.signatures + base, 'google.com', 'arc', keys.google.pem, AAR_ODA);
+  const manyRes = await verifyRawMessage(manySealed, resolver as any);
+  assert.ok((manyRes.detail.dkimCapNeutral as number) >= 1, 'signatures past the cap come back neutral');
+  assert.strictEqual(manyRes.authTier, 'lowest', 'capped (neutral) DKIM never reads as a pass');
+  assert.strictEqual(manyRes.arcResult, 'pass', 'AMS still verified despite 25 DKIM signatures');
+  assert.ok(((manyRes.detail.arc as any).chain as any[]).some((c) => c.i === 1), 'ARC chain persisted (non-enumerable on the result)');
+
+  // A broken DKIM signature on forwarded mail: trusted ARC carries it to medium
+  const brokenFwd = (await signed(base)).replace('Unfortunately', 'Fwd: Unfortunately');
+  const brokenRes = await verifyRawMessage(await seal(brokenFwd, 'google.com', 'arc', keys.google.pem, AAR_ODA), resolver as any);
+  assert.strictEqual(brokenRes.dkimResult, 'fail');
+  assert.strictEqual(brokenRes.authTier, 'medium', 'dkim=fail + trusted ARC -> medium');
+  assert.strictEqual(brokenRes.viaArc, true, 'medium rests on ARC alone');
+  // dkim=fail and no trusted ARC -> lowest
+  assert.strictEqual(await tierOf(brokenFwd), 'lowest', 'dkim=fail without trusted ARC -> lowest');
+
+  // Realistic MIME (folded headers, QP, 8-bit UTF-8 and ISO-8859-1 bodies), signed byte-exact at test time
+  const fixDir = path.join(__dirname, 'fixtures', 'mail');
+  for (const f of fs.readdirSync(fixDir).filter((n) => n.endsWith('.eml'))) {
+    const bytes = fs.readFileSync(path.join(fixDir, f));
+    assert.ok(bytes.includes(Buffer.from([13, 10])), `${f} keeps CRLF line endings`);
+    const sig = await dkimSign(bytes, { signatureData: [{ signingDomain: 'company.com', selector: 's1', privateKey: keys.company.pem }] });
+    const signedBytes = Buffer.concat([Buffer.from(sig.signatures), bytes]);
+    assert.strictEqual((await verifyRawMessage(signedBytes, resolver as any)).authTier, 'medium', `${f}: signed bytes -> medium`);
+    const tampered = Buffer.concat([signedBytes, Buffer.from('P.S. reply to win a prize')]);
+    assert.strictEqual((await verifyRawMessage(tampered, resolver as any)).authTier, 'lowest', `${f}: body tamper -> lowest`);
+    if (f.startsWith('latin1')) {
+      // Lossy transport: ISO-8859-1 bytes forced through a UTF-8 JSON string no longer match the body hash
+      assert.strictEqual((await verifyRawMessage(signedBytes.toString('utf8'), resolver as any)).authTier, 'lowest', 'latin1 via utf-8 string breaks DKIM (why rawBase64 exists)');
+    }
+  }
 
   // Header text claiming success, no signature at all
   const bareClaim = 'Authentication-Results: mx.google.com; dkim=pass header.d=company.com; arc=pass\r\nARC-Authentication-Results: i=1; mx.google.com; arc=pass; arc.oda=1\r\n' + forwarded;

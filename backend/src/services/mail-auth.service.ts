@@ -8,7 +8,7 @@ import type { AuthenticateResult, DNSResolver } from 'mailauth';
 import { dbRun } from '../db/database';
 import { activeKeyId, encrypt } from '../utils/crypto';
 
-export type MailAuthTier = 'medium' | 'low' | 'lowest' | 'unknown';
+export type MailAuthTier = 'medium' | 'lowest' | 'unknown';
 
 export interface MailAuthSummary {
   authTier: MailAuthTier;
@@ -20,7 +20,7 @@ export interface MailAuthSummary {
 
 /** Confidence cap applied to forwarded-ingest evidence per tier. */
 export function tierCap(tier?: MailAuthTier): number {
-  return tier === 'medium' ? 0.85 : tier === 'low' ? 0.8 : 0.75;
+  return tier === 'medium' ? 0.85 : 0.75;
 }
 
 // Sealers whose ARC we accept as the forwarding hop. gmail.com is a mailbox, not a sealer.
@@ -53,9 +53,9 @@ function tag(value: string, name: string): string | undefined {
 }
 
 /** Applies the ARC policy on top of mailauth's chain verdict. Exported for the self-check. */
-export function arcAccepted(raw: string, arcResult: string): { ok: boolean; why: string; sealer?: string; i?: number; cv?: string; oda?: boolean } {
+export function arcAccepted(raw: string | Buffer, arcResult: string): { ok: boolean; why: string; sealer?: string; i?: number; cv?: string; oda?: boolean } {
   if (arcResult !== 'pass') return { ok: false, why: `arc=${arcResult}` };
-  const fields = rawHeaderFields(raw);
+  const fields = rawHeaderFields(typeof raw === 'string' ? raw : raw.toString('latin1'));
   const seals = fields.filter((f) => f.name === 'arc-seal');
   const nums = seals.map((s) => Number(tag(s.value, 'i'))).filter(Number.isFinite).sort((a, b) => a - b);
   if (!nums.length || nums.some((n, idx) => n !== idx + 1)) return { ok: false, why: 'instance gap' };
@@ -74,30 +74,56 @@ export function arcAccepted(raw: string, arcResult: string): { ok: boolean; why:
 }
 
 /** Verifies a raw RFC 5322 message. No raw → unverified_claim (lowest). */
-export async function verifyRawMessage(raw: string | undefined, resolver?: DNSResolver): Promise<MailAuthSummary & { rawSha256?: string }> {
+/**
+ * senderIp: the sending MTA's address as reported by the relay. Not req.ip — that is the relay itself, so SPF
+ * would evaluate the wrong host. Without it, trustReceived falls back to the newest Received header.
+ */
+export async function verifyRawMessage(raw: string | Buffer | undefined, resolver?: DNSResolver, senderIp?: string): Promise<MailAuthSummary & { rawSha256?: string; viaArc?: boolean }> {
   if (!raw || Buffer.byteLength(raw) > RAW_MIME_MAX_BYTES) {
     return { authTier: 'lowest', dkimResult: 'none', arcResult: 'none', detail: { unverified_claim: true, reason: raw ? 'raw too large' : 'no raw message' } };
   }
   let res: AuthenticateResult;
   try {
-    res = await authenticate(raw, { trustReceived: true, strict: true, disableBimi: true, ...(resolver ? { resolver } : {}) });
+    res = await authenticate(raw, { trustReceived: true, strict: true, disableBimi: true, ...(senderIp ? { ip: senderIp } : {}), ...(resolver ? { resolver } : {}) });
   } catch (err: any) {
     return { authTier: 'lowest', dkimResult: 'temperror', arcResult: 'none', detail: { unverified_claim: true, error: String(err?.message || err) } };
   }
-  const sigs = (res.dkim?.results || []).map((r) => ({ domain: r.signingDomain, result: r.status?.result }));
-  const dkimPass = sigs.some((s) => s.result === 'pass');
+  // Built by hand: arc.chain is non-enumerable, and the sealed Authentication-Results header is never stored.
+  const sigs = (res.dkim?.results || []).map((r) => ({
+    domain: r.signingDomain, selector: r.selector, result: r.status?.result, warnings: r.status?.warnings,
+  }));
+  // Signatures past mailauth's cap (maxSignatures=20) come back `neutral`, unverified: never read that as a pass.
+  // The newest ARC-Message-Signature is exempt from the cap, so the ARC verdict is unaffected.
+  const capNeutral = sigs.filter((s) => s.result === 'neutral').length;
+  const dkimFail = sigs.some((s) => s.result === 'fail' || s.result === 'permerror');
+  const dkimPass = !capNeutral && !dkimFail && sigs.some((s) => s.result === 'pass');
   const arcResult = res.arc ? String(res.arc.status?.result || 'none') : 'none';
+  const sealErrors = res.arc ? res.arc.sealErrors || [] : [];
   const arc = arcAccepted(raw, arcResult);
-  const authTier: MailAuthTier = dkimPass ? 'medium' : arc.ok ? 'low' : 'lowest';
+  if (capNeutral) console.warn(`[MailAuth] dkim.cap_neutral=${capNeutral} (${sigs.length} DKIM-Signature fields)`);
+  // A trusted sealer with oda=1 certifies it authenticated the origin, so it stands in for a DKIM signature that
+  // forwarding broke (body mangling, retired selector): trusted ARC is `medium` whatever the original DKIM says.
+  const trustedArc = arc.ok && !sealErrors.length;
+  const authTier: MailAuthTier = capNeutral ? 'lowest' : dkimPass || trustedArc ? 'medium' : 'lowest';
   return {
     authTier,
-    dkimResult: dkimPass ? 'pass' : sigs[0]?.result || 'none',
+    dkimResult: dkimPass ? 'pass' : dkimFail ? 'fail' : sigs[0]?.result || 'none',
     arcResult,
     rawSha256: crypto.createHash('sha256').update(raw).digest('hex'),
+    viaArc: authTier === 'medium' && !dkimPass,
     detail: {
+      ipSource: senderIp ? 'relay' : 'received-header',
       dkim: sigs,
-      arc: { result: arcResult, ...arc, allowlistVersion: ARC_SEALER_ALLOWLIST_VERSION },
-      dmarc: res.dmarc ? res.dmarc.status?.result : 'none',
+      dkimCapNeutral: capNeutral,
+      arc: {
+        result: arcResult, ...arc, allowlistVersion: ARC_SEALER_ALLOWLIST_VERSION,
+        // shouldSeal keeps a broken chain distinguishable from an absent one; warnings carry non-strict leniencies
+        shouldSeal: res.arc ? res.arc.status?.shouldSeal : undefined,
+        sealErrors,
+        warnings: res.arc ? res.arc.warnings : undefined,
+        chain: res.arc ? (res.arc.chain || []).map((c) => ({ i: c.i, ams: c.messageSignature?.status?.result })) : [],
+      },
+      dmarc: res.dmarc ? { status: res.dmarc.status?.result, policy: (res.dmarc as any).policy } : 'none',
       unverified_claim: authTier === 'lowest',
     },
   };
@@ -126,12 +152,13 @@ function encryptionKey(): string {
   return key;
 }
 
-/** Keeps the encrypted raw message for 7 days (terminal verdicts at `low` tier only), for audit. */
-export async function keepRawForAudit(emailId: string, raw: string): Promise<void> {
+/** Keeps the encrypted raw message for 7 days (terminal verdicts whose trust rests on ARC alone), for audit. */
+export async function keepRawForAudit(emailId: string, raw: string | Buffer): Promise<void> {
   const keyId = activeKeyId();
   await dbRun(
     `INSERT INTO email_raw_audit (email_id, raw_enc, key_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (email_id) DO NOTHING`,
-    [emailId, encrypt(raw, encryptionKey(), keyId), keyId, new Date(Date.now() + RAW_AUDIT_TTL_MS).toISOString()],
+    // stored as base64 of the exact bytes, so 8-bit bodies survive the round trip
+    [emailId, encrypt(Buffer.from(raw).toString('base64'), encryptionKey(), keyId), keyId, new Date(Date.now() + RAW_AUDIT_TTL_MS).toISOString()],
   );
 }
 

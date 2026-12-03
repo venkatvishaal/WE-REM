@@ -103,6 +103,11 @@ const app = require('../index').default;
     assert.strictEqual(health.status, 200, '17 fresh server boots cleanly and responds /api/health');
     const unauthModels = await fetch(`${base}/api/agent/models-health`);
     assert.strictEqual(unauthModels.status, 401, '32 /api/agent/models-health requires authentication');
+    // Forwarding webhook: its own parser takes a 200 KB envelope (global default is 100 KB); raw over 1 MB is a 413
+    const post = (body: unknown) => fetch(`${base}/api/ingest/forward`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.strictEqual((await post({ raw: 'x'.repeat(200_000) })).status, 400, 'webhook parses a 200 KB envelope (then wants a token)');
+    assert.strictEqual((await post({ token: 'abc', raw: 'x'.repeat(1_100_000) })).status, 413, 'raw MIME over 1 MB -> 413');
+    assert.strictEqual((await fetch(`${base}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ x: 'y'.repeat(200_000) }) })).status, 413, 'other routes keep the 100 KB default');
   } finally {
     server.close();
   }

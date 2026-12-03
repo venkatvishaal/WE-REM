@@ -1,0 +1,28 @@
+Return-Path: <bounce+abc123@mail.careers.example.com>
+Received: from mail-out.careers.example.com (mail-out.careers.example.com [198.51.100.24])
+	by mx.example.org with ESMTPS id 4f2a1b;
+	Tue, 01 Dec 2026 10:00:03 +0000
+From: "Example Corp Talent Acquisition" <careers@company.com>
+To: Candidate Name <me@example.org>
+Subject: =?UTF-8?Q?Your_application_for_Software_Engineer_=E2=80=93_Req_#?=
+ =?UTF-8?Q?R-104233?=
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <CAF8x9k2-0001@mail.careers.example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1_7f3a"
+
+--b1_7f3a
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+Hi Candidate,=0A=0AThank you for applying to Software Engineer =E2=80=93 R-104233.=
+ We have received your application and will be in touch.
+
+--b1_7f3a
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+<p>Hi Candidate,</p><p>Thank you for applying to <b>Software Engineer =E2=80=93 R-1=
+04233</b>.</p>
+
+--b1_7f3a--

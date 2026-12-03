@@ -7,7 +7,8 @@ import { ah, uid } from '../middleware/auth';
 import { parseEmail, upsertApplication } from '../services/parser.service';
 import { storedBodyParts } from '../services/monitor.service';
 import { clearImapConfig, loadImapConfig, saveImapConfig, testImapConnection } from '../services/imap.service';
-import { keepRawForAudit, purgeExpiredRawAudit, verifyRawMessage } from '../services/mail-auth.service';
+import * as net from 'net';
+import { keepRawForAudit, purgeExpiredRawAudit, RAW_MIME_MAX_BYTES, verifyRawMessage } from '../services/mail-auth.service';
 import { EVENT_TO_STATUS, isTerminal } from '../domain/status';
 
 const router = Router();
@@ -28,7 +29,13 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
     return;
   }
 
-  const { to, token: bodyToken, from, sender, subject, text, html, bodyText, bodyHtml, messageId, receivedAt, raw } = req.body || {};
+  const { to, token: bodyToken, from, sender, subject, text, html, bodyText, bodyHtml, messageId, receivedAt, raw, rawBase64, senderIp } = req.body || {};
+  // rawBase64 is byte-exact; a JSON string can't carry an 8-bit non-UTF-8 body, so DKIM over `raw` may fail on those.
+  const rawMime: Buffer | string | undefined = typeof rawBase64 === 'string' ? Buffer.from(rawBase64, 'base64') : typeof raw === 'string' ? raw : undefined;
+  if (rawMime && Buffer.byteLength(rawMime) > RAW_MIME_MAX_BYTES) {
+    res.status(413).json({ error: `raw message exceeds ${RAW_MIME_MAX_BYTES} bytes` });
+    return;
+  }
   let token = typeof bodyToken === 'string' ? bodyToken.trim() : '';
   if (!token && typeof to === 'string') {
     const m = to.match(/applications\+([a-f0-9]{16,48})@/i);
@@ -50,8 +57,8 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
   const receiptTime = now;
   const displayTime = receivedAt && !Number.isNaN(Date.parse(String(receivedAt))) ? new Date(String(receivedAt)).toISOString() : now;
   // Trust comes only from verifying the raw MIME; posted header text is never trusted (§21).
-  const rawMime = typeof raw === 'string' ? raw : undefined;
-  const authSummary = await verifyRawMessage(rawMime);
+  const relayIp = typeof senderIp === 'string' && net.isIP(senderIp.trim()) ? senderIp.trim() : undefined;
+  const authSummary = await verifyRawMessage(rawMime, undefined, relayIp);
   await purgeExpiredRawAudit().catch((err) => console.warn('[Ingest] raw audit purge failed:', err));
   const extMsgId = String(messageId || `fwd_${crypto.createHash('sha1').update(`${from || sender}|${subject}|${displayTime}`).digest('hex')}`);
   const emailRowId = generateId();
@@ -112,7 +119,7 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
   await dbRun(`UPDATE email_messages SET parsed = TRUE, application_id = COALESCE(?, application_id) WHERE id = ? AND user_id = ?`, [result.applicationId || null, msgId, user.id]);
   // Raw is kept only where a human may need to re-check the chain: terminal verdicts resting on ARC alone.
   const proposed = EVENT_TO_STATUS[parsed.event];
-  if (rawMime && authSummary.authTier === 'low' && proposed && isTerminal(proposed)) await keepRawForAudit(msgId, rawMime);
+  if (rawMime && authSummary.viaArc && proposed && isTerminal(proposed)) await keepRawForAudit(msgId, rawMime);
   res.json({ accepted: true, emailId: msgId, applicationId: result.applicationId, authTier: authSummary.authTier, dkim: authSummary.dkimResult, action: result.result });
 }
 
