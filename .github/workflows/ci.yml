@@ -29,7 +29,7 @@ jobs:
       TOKEN_ENCRYPTION_KEY: ci-token-encryption-key-01234567
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '20'
       - run: npm ci --prefix backend
@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '20'
       - run: npm ci --prefix backend
@@ -68,7 +68,7 @@ jobs:
           else
             echo "run_live=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         if: steps.changed.outputs.run_live == 'true'
         with:
           node-version: '20'
