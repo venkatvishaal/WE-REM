@@ -390,6 +390,38 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   });
   assert.strictEqual(vetoC.applicationId, vetoA.applicationId, 'same req ID still matches');
 
+  // Rule 8: company-only evidence with several open roles changes nothing and goes to review
+  const R8 = await upsertUser('rule8@example.com');
+  const roleA = await applyEvidence(R8, { source: 'agent', sourceId: 'r8-a', event: 'APPLICATION_SUBMITTED', company: 'TwoRoleCo', jobTitle: 'Data Analyst', occurredAt: '2026-06-01T00:00:00Z', confidence: 0.99 });
+  const roleB = await applyEvidence(R8, { source: 'agent', sourceId: 'r8-b', event: 'APPLICATION_SUBMITTED', company: 'TwoRoleCo', jobTitle: 'Platform Engineer', occurredAt: '2026-06-02T00:00:00Z', confidence: 0.99 });
+  assert.notStrictEqual(roleA.applicationId, roleB.applicationId);
+  const vague = await applyEvidence(R8, { source: 'email', sourceId: 'r8-mail', event: 'INTERVIEW_INVITED', company: 'TwoRoleCo', occurredAt: '2026-06-05T00:00:00Z' });
+  assert.strictEqual(vague.result, 'review_required', 'company-only match with 2 open roles -> review');
+  assert.strictEqual(vague.statusChanged, false);
+  assert.strictEqual((await app(roleA.applicationId)).status, 'applied', 'first role untouched');
+  assert.strictEqual((await app(roleB.applicationId)).status, 'applied', 'second role untouched');
+  const r8Review = await dbGet(`SELECT kind FROM review_items WHERE user_id = ? AND source_id = 'r8-mail#link' AND status = 'open'`, [R8]);
+  assert.strictEqual(r8Review?.kind, 'weak_match');
+  // Linking it to the right role (what the review's link action does) applies it there only
+  await applyEvidence(R8, { source: 'email', sourceId: 'r8-mail#review', event: 'INTERVIEW_INVITED', company: 'TwoRoleCo', applicationId: roleB.applicationId, occurredAt: '2026-06-05T00:00:00Z' });
+  assert.strictEqual((await app(roleB.applicationId)).status, 'interview');
+  assert.strictEqual((await app(roleA.applicationId)).status, 'applied');
+
+  // Review queue at the cap evicts random audit samples before the oldest real item
+  const EV = await upsertUser('evict@example.com');
+  const { REVIEW_QUEUE_CAP } = require('./evidence.service');
+  for (let i = 0; i < REVIEW_QUEUE_CAP; i++) {
+    const kind = i === 1 ? 'low_confidence_sample' : 'uncertain';
+    await dbRun(
+      `INSERT INTO review_items (id, user_id, source, source_id, kind, payload_json, status, created_at) VALUES (?, ?, 'email', ?, ?, '{}', 'open', ?)`,
+      [`ev-${i}`, EV, `ev-src-${i}`, kind, new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString()],
+    );
+  }
+  await applyEvidence(EV, { source: 'agent', sourceId: 'ev-new', event: 'INTERVIEW_INVITED', company: 'EvictCo', jobTitle: 'X', occurredAt: '2026-06-01T00:00:00Z', confidence: 0.7 });
+  const evicted = await dbAll(`SELECT id FROM review_items WHERE user_id = ? AND resolution = 'fifo_evicted'`, [EV]);
+  assert.deepStrictEqual(evicted.map((r: any) => r.id), ['ev-1'], 'the audit sample is evicted, not the oldest real item');
+  assert.strictEqual((await dbGet(`SELECT status FROM review_items WHERE id = 'ev-0'`))?.status, 'open', 'oldest real item kept');
+
   await closeDb();
   console.log('evidence self-check: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

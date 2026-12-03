@@ -290,7 +290,9 @@ export async function queueReview(
   // 10.3 FIFO admission cap: evict oldest open items before admitting beyond cap
   if (!existingOpen) {
     const openRows = await dbAll<{ id: string }>(
-      `SELECT id FROM review_items WHERE user_id = ? AND status = 'open' ORDER BY created_at ASC`,
+      // Random low-confidence audit samples go first; real items waiting longest are kept, not discarded
+      `SELECT id FROM review_items WHERE user_id = ? AND status = 'open'
+       ORDER BY CASE WHEN kind = 'low_confidence_sample' THEN 0 ELSE 1 END, created_at ASC`,
       [userId],
     );
     const excess = openRows.length - REVIEW_QUEUE_CAP + 1;
@@ -452,12 +454,13 @@ export async function applyEvidence(userId: string, input: Evidence): Promise<Ev
       return { result: 'review_required', applicationId: app.id, previousStatus: currentAppStatus, newStatus: currentAppStatus, statusChanged: false, reviewId };
     }
 
-    const result = await updateFromEvidence(userId, app, ev, proposed);
+    // Company-only match with several open roles: applying to the first row would silently update the wrong
+    // application. Change nothing; the review's confirm/link/create applies it to the role you pick.
     if (weak) {
-      result.reviewId = await queueReview(userId, { ...ev, sourceId: `${ev.sourceId}#link` }, 'weak_match', app.id);
-      await dbRun('UPDATE applications SET needs_review = TRUE WHERE id = ? AND user_id = ?', [app.id, userId]);
+      const reviewId = await queueReview(userId, { ...ev, sourceId: `${ev.sourceId}#link` }, 'weak_match', app.id);
+      return { result: 'review_required', applicationId: app.id, statusChanged: false, reviewId };
     }
-    return result;
+    return updateFromEvidence(userId, app, ev, proposed);
   });
 }
 
