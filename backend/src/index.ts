@@ -21,7 +21,7 @@ import reviewsRouter from './routes/reviews';
 import extensionRouter from './routes/extension';
 import agentRouter from './routes/agent';
 import ingestRouter, { handleForwardedEmailWebhook } from './routes/ingest';
-import { RAW_ENVELOPE_MAX_BYTES } from './services/mail-auth.service';
+import { purgeExpiredRawAudit, RAW_ENVELOPE_MAX_BYTES } from './services/mail-auth.service';
 import { exchangePairingCode } from './services/portal-sync.service';
 
 const app = express();
@@ -216,6 +216,10 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 // ── Start server ───────────────────────────────────────────────
 async function bootstrap() {
   await initDb();
+  // The 7-day raw-audit promise can't depend on ENABLE_BACKGROUND_SYNC or on webhook traffic: purge at boot and daily.
+  const purge = () => purgeExpiredRawAudit().catch((err) => console.warn('[Server] raw audit purge failed:', err));
+  await purge();
+  setInterval(purge, 24 * 3600_000).unref();
   app.listen(PORT, () => {
     console.log(`[Server] Job Tracker API on http://localhost:${PORT}`);
     startMonitoring();

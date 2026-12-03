@@ -83,6 +83,20 @@ const app = require('../index').default;
   }
   assert.strictEqual(await snapshot(), before, '17 second migration run changes no column');
   assert.ok(migIds.includes('0015_mail_auth.sql'), '17 0015 migration applied');
+  // Raw-audit purge removes only expired copies (it now runs at boot and daily, independent of background sync)
+  {
+    const { upsertUser } = require('../services/user.service');
+    const { purgeExpiredRawAudit } = require('../services/mail-auth.service');
+    const pu = await upsertUser('bootstrap-purge@example.com');
+    for (const [id, days] of [['purge-old', -1], ['purge-new', 6]] as const) {
+      await dbRun(`INSERT INTO email_messages (id, user_id, gmail_message_id, subject, sender, received_at) VALUES (?, ?, ?, 's', 'f', ?)`, [id, pu, id, new Date().toISOString()]);
+      await dbRun(`INSERT INTO email_raw_audit (email_id, raw_enc, key_id, expires_at) VALUES (?, 'x', 'k1', ?)`, [id, new Date(Date.now() + days * 86_400_000).toISOString()]);
+    }
+    await purgeExpiredRawAudit();
+    const left = (await dbAll<{ email_id: string }>(`SELECT email_id FROM email_raw_audit WHERE email_id IN ('purge-old', 'purge-new')`)).map((r) => r.email_id);
+    assert.deepStrictEqual(left, ['purge-new'], 'raw audit purge drops only expired rows');
+    await dbRun(`DELETE FROM users WHERE id = ?`, [pu]);
+  }
   // SPF/DMARC are decorative: the column itself says so, for anyone reading the schema
   const colComment = await dbGet<{ c: string | null }>(
     `SELECT col_description(c.oid, a.attnum) AS c FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
