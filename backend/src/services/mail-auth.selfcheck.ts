@@ -4,7 +4,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { dkimSign, sealMessage } from 'mailauth';
-import { arcAccepted, gmailAuthFromHeaders, verifyRawMessage } from './mail-auth.service';
+import { arcAccepted, decodeRawBase64, gmailAuthFromHeaders, tierCap, verifyRawMessage } from './mail-auth.service';
 
 function keyPair() {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -53,6 +53,7 @@ async function seal(msg: string, signingDomain: string, selector: string, pem: s
   return headers.toString() + msg;
 }
 
+const pick = (d: Record<string, unknown>) => ({ spf: d.spf, spfIpSource: d.spfIpSource });
 const tierOf = async (raw?: string) => (await verifyRawMessage(raw, resolver as any)).authTier;
 const AAR_ODA = 'mx.example.net; dkim=pass header.d=company.com; arc.oda=1';
 const AAR_NO_ODA = 'mx.example.net; dkim=pass header.d=company.com';
@@ -120,6 +121,21 @@ async function main() {
     }
   }
 
+  // Strict base64: shape, then canonical round trip. Buffer.from alone would accept every one of the rejects.
+  const status = (fn: () => unknown) => { try { fn(); return 200; } catch (e: any) { return e?.status ?? 500; } };
+  for (const bad of ['!!!', 'aGVsbG8== garbage', 'aGVs=bG8', 'QR==', 'aGVsbG8', 'aGVs-bG8_', 'aGVsbG8=' + String.fromCharCode(0)]) {
+    assert.strictEqual(status(() => decodeRawBase64(bad)), 400, `rawBase64 ${JSON.stringify(bad)} -> 400`);
+  }
+  assert.strictEqual(decodeRawBase64('aGVsbG8=').toString(), 'hello', 'valid base64 decodes');
+  assert.strictEqual(decodeRawBase64('aGVs' + String.fromCharCode(13, 10) + 'bG8=').toString(), 'hello', 'RFC 4648 line breaks are allowed');
+  assert.strictEqual(decodeRawBase64('').length, 0, 'empty decodes to empty (handler treats it as no raw)');
+
+  // Tier caps, including `low` (no longer emitted by the webhook, kept for stored rows / future Gmail enforcement)
+  assert.strictEqual(tierCap('low'), 0.8);
+  assert.strictEqual(tierCap('medium'), 0.85);
+  assert.strictEqual(tierCap('lowest'), 0.75);
+  assert.strictEqual(tierCap('unknown'), 0.75);
+
   // Header text claiming success, no signature at all
   const bareClaim = 'Authentication-Results: mx.google.com; dkim=pass header.d=company.com; arc=pass\r\nARC-Authentication-Results: i=1; mx.google.com; arc=pass; arc.oda=1\r\n' + forwarded;
   assert.strictEqual(await tierOf(bareClaim), 'lowest', 'bare dkim=pass text without a signature -> lowest');
@@ -132,6 +148,27 @@ async function main() {
   assert.strictEqual(gmailAuthFromHeaders(['mx.google.com.evil.com; dkim=pass']).authTier, 'unknown', 'look-alike authserv-id ignored');
   assert.strictEqual(gmailAuthFromHeaders(['relay.evil.com; dkim=fail', 'mx.google.com; dkim=pass']).authTier, 'unknown', 'lower mx.google.com header ignored');
   assert.strictEqual(gmailAuthFromHeaders([]).authTier, 'unknown', 'missing -> unknown');
+  // SPF is always stored as a pair, never a bare value a reader could take for a verdict
+  assert.deepStrictEqual(pick(gmailAuthFromHeaders(['mx.google.com; dkim=pass header.i=@x.com']).detail), { spf: null, spfIpSource: 'none' });
+  assert.deepStrictEqual(pick(gmailAuthFromHeaders(['mx.google.com; dkim=pass; spf=softfail']).detail), { spf: 'softfail', spfIpSource: 'google-delivery' });
+  assert.deepStrictEqual(pick((await verifyRawMessage(dkimOk, resolver as any)).detail), { spf: null, spfIpSource: 'none' }, 'no relay IP, no Received from-clause -> null + none');
+  assert.strictEqual((await verifyRawMessage(dkimOk, resolver as any, '192.0.2.7')).detail.spfIpSource, 'relay-unverified', 'relay senderIp is marked unverified');
+  const withRcvd = 'Received: from mx.relay.example (mx.relay.example [192.0.2.9]) by mx.example.org\r\n' + dkimOk;
+  assert.strictEqual((await verifyRawMessage(withRcvd, resolver as any)).detail.spfIpSource, 'received-header', 'IP from a standard Received from-clause');
+
+  // Tracked-column guard: SPF/DMARC must never drive a decision. Only mail-auth.service may name them.
+  const srcRoot = path.join(__dirname, '..');
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'fixtures') walk(p); continue; }
+      if (!/\.ts$/.test(e.name) || /selfcheck\.ts$/.test(e.name) || e.name === 'mail-auth.service.ts') continue;
+      if (/\bspf\b|spfIpSource|\bdmarc\b/i.test(fs.readFileSync(p, 'utf-8'))) offenders.push(path.relative(srcRoot, p));
+    }
+  };
+  walk(srcRoot);
+  assert.deepStrictEqual(offenders, [], `spf/dmarc referenced outside mail-auth.service (decorative fields must not drive logic): ${offenders.join(', ')}`);
 
   console.log('mail-auth self-check: all passed');
 }

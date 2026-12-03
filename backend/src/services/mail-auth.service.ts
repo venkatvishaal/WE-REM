@@ -32,6 +32,26 @@ export const ARC_SEALER_ALLOWLIST = [
 ];
 
 export const RAW_MIME_MAX_BYTES = 1_000_000;
+/** Route parser limit: 1 MB base64-encoded (~1.37 MB) plus headroom for JSON escaping of text/html fields. */
+export const RAW_ENVELOPE_MAX_BYTES = 2_400_000;
+
+// RFC 4648 §4 alphabet in 4-char groups with correct padding. Buffer.from(x, 'base64') never throws: it accepts the
+// URL-safe alphabet, skips garbage and truncates, so the shape is checked first and a canonical round trip second.
+const B64_SHAPE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function clientError(status: number, message: string): Error {
+  return Object.assign(new Error(message), { status, expose: true });
+}
+
+/** Strict decode of the webhook's rawBase64. Throws a 400 (exposed) on anything a DKIM body can't trust. */
+export function decodeRawBase64(input: string): Buffer {
+  const clean = input.replace(/[\r\n\t ]+/g, ''); // RFC 4648 allows line breaks in transport
+  if (!B64_SHAPE.test(clean)) throw clientError(400, 'rawBase64 is not valid base64');
+  const buf = Buffer.from(clean, 'base64');
+  // 'QR==' has the right shape and decodes like 'QQ==' but has non-zero pad bits: the sender emitted garbage
+  if (buf.toString('base64') !== clean) throw clientError(400, 'rawBase64 is not canonical base64');
+  return buf;
+}
 const RAW_AUDIT_TTL_MS = 7 * 24 * 3600 * 1000;
 
 function onAllowlist(domain: string): boolean {
@@ -116,8 +136,9 @@ export async function verifyRawMessage(raw: string | Buffer | undefined, resolve
     detail: {
       // SPF is recorded, never enforced. senderIp is unauthenticated relay input; without it mailauth may find no IP
       // at all (non-standard Received `from` clause), so an empty SPF is stored as null, never read as a pass.
-      spf: res.spf ? res.spf.status?.result ?? null : null,
-      spfIpSource: senderIp ? 'relay-unverified' : res.spf ? 'received-header' : 'none',
+      // No client-ip = mailauth had nothing to evaluate (it reports temperror): store null, not that.
+      spf: res.spf && res.spf['client-ip'] ? res.spf.status?.result ?? null : null,
+      spfIpSource: !(res.spf && res.spf['client-ip']) ? 'none' : senderIp ? 'relay-unverified' : 'received-header',
       dkim: sigs,
       dkimCapNeutral: capNeutral,
       arc: {
@@ -142,13 +163,18 @@ export function gmailAuthFromHeaders(authResults: string[]): MailAuthSummary {
   const top = authResults[0];
   const servId = top?.split(';')[0].trim().split(/\s+/)[0].toLowerCase();
   if (!top || servId !== 'mx.google.com') {
-    return { authTier: 'unknown', dkimResult: 'none', arcResult: 'none', detail: { source: 'gmail', reason: top ? `authserv-id ${servId}` : 'no Authentication-Results' } };
+    return { authTier: 'unknown', dkimResult: 'none', arcResult: 'none', detail: { source: 'gmail', reason: top ? `authserv-id ${servId}` : 'no Authentication-Results', spf: null, spfIpSource: 'none' } };
   }
   const result = (k: string) => top.match(new RegExp(`\\b${k}=([a-z]+)`, 'i'))?.[1]?.toLowerCase() || 'none';
   const dkim = result('dkim');
   const dmarc = result('dmarc');
   const authTier: MailAuthTier = dkim === 'fail' || dmarc === 'fail' ? 'lowest' : dkim === 'pass' ? 'medium' : 'unknown';
-  return { authTier, dkimResult: dkim, arcResult: result('arc'), detail: { source: 'gmail', dkim, dmarc, spf: result('spf'), headerD: tag(top, 'header.d') } };
+  return { authTier, dkimResult: dkim, arcResult: result('arc'), detail: {
+    source: 'gmail', dkim, dmarc, headerD: tag(top, 'header.d'),
+    // Google's own delivery-time SPF (it saw the connecting IP). Recorded, never enforced; absent = null, not 'none'.
+    spf: /\bspf=/i.test(top) ? result('spf') : null,
+    spfIpSource: /\bspf=/i.test(top) ? 'google-delivery' : 'none',
+  } };
 }
 
 function encryptionKey(): string {

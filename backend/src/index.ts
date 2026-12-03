@@ -21,6 +21,7 @@ import reviewsRouter from './routes/reviews';
 import extensionRouter from './routes/extension';
 import agentRouter from './routes/agent';
 import ingestRouter, { handleForwardedEmailWebhook } from './routes/ingest';
+import { RAW_ENVELOPE_MAX_BYTES } from './services/mail-auth.service';
 import { exchangePairingCode } from './services/portal-sync.service';
 
 const app = express();
@@ -112,8 +113,8 @@ app.post('/api/extension/pair', ah(async (req, res) => {
 }));
 
 // Forwarding-address webhook ingest (§6.1)
-// 1.6 MB: just above 1 MB of raw MIME base64-encoded (~1.37 MB), so body-parser rejects oversize before buffering more
-app.post('/api/ingest/forward', express.json({ limit: '1.6mb' }), ah(handleForwardedEmailWebhook));
+// Envelope cap: 1 MB of raw MIME base64-encoded plus escaping headroom; body-parser rejects beyond it before buffering more
+app.post('/api/ingest/forward', express.json({ limit: RAW_ENVELOPE_MAX_BYTES }), ah(handleForwardedEmailWebhook));
 
 // Telegram calls this when someone messages the bot; the secret header proves it is Telegram
 app.post('/api/telegram/webhook', ah(async (req, res) => {

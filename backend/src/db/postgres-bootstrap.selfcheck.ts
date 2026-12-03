@@ -83,6 +83,12 @@ const app = require('../index').default;
   }
   assert.strictEqual(await snapshot(), before, '17 second migration run changes no column');
   assert.ok(migIds.includes('0015_mail_auth.sql'), '17 0015 migration applied');
+  // SPF/DMARC are decorative: the column itself says so, for anyone reading the schema
+  const colComment = await dbGet<{ c: string | null }>(
+    `SELECT col_description(c.oid, a.attnum) AS c FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+     WHERE c.relname = 'email_messages' AND a.attname = 'auth_result_json'`,
+  );
+  assert.ok(/DECORATIVE: never filter, score or enforce/.test(colComment?.c || ''), `auth_result_json column comment marks spf/dmarc decorative: ${colComment?.c}`);
 
   // 15 Live DB query test for 'what? really?' + jsonb_exists
   const qRes = await dbGet<{ txt: string; has_k: boolean }>(
@@ -121,7 +127,16 @@ const app = require('../index').default;
     assert.strictEqual((await post({ token: fwdToken, rawBase64: mime(1_010_000).toString('base64') })).status, 413, 'rawBase64 decoding to 1.01 MB -> 413 from the handler');
     assert.strictEqual((await post({ token: fwdToken, raw: 'x'.repeat(1_010_000) })).status, 413, 'raw string of 1.01 MB -> 413 from the handler');
     assert.strictEqual((await post({ token: fwdToken, rawBase64: 'not*base64!' })).status, 400, 'invalid base64 -> 400, never silently truncated');
-    assert.strictEqual((await post({ token: fwdToken, rawBase64: 'x'.repeat(1_700_000) })).status, 413, 'envelope over 1.6 MB -> 413 from body-parser');
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: '!!!' })).status, 400, "'!!!' -> 400, not an empty message");
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: 'QR==' })).status, 400, 'non-canonical pad bits -> 400');
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: '', subject: 's' })).status, 200, 'empty rawBase64 = no raw, still processed');
+    // raw (JSON string) path: same decoded-byte cap
+    const rawAt1MB = head.toString() + 'a'.repeat(1_000_000 - head.length);
+    assert.strictEqual((await post({ token: fwdToken, raw: rawAt1MB, subject: 's' })).status, 200, 'raw of exactly 1 MB -> 200');
+    // Mount order: a 200 KB raw must get past the global 100 KB parser and be processed by the webhook
+    const raw200k = head.toString() + 'b'.repeat(200_000);
+    assert.strictEqual((await post({ token: fwdToken, raw: raw200k, subject: 's' })).status, 200, '200 KB raw survives the global 100 KB parser');
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: 'x'.repeat(2_500_000) })).status, 413, 'envelope over 2.4 MB -> 413 from body-parser');
     await dbRun(`DELETE FROM users WHERE id = ?`, [fwdUser]);
     assert.strictEqual((await fetch(`${base}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ x: 'y'.repeat(200_000) }) })).status, 413, 'other routes keep the 100 KB default');
   } finally {

@@ -8,7 +8,7 @@ import { parseEmail, upsertApplication } from '../services/parser.service';
 import { storedBodyParts } from '../services/monitor.service';
 import { clearImapConfig, loadImapConfig, saveImapConfig, testImapConnection } from '../services/imap.service';
 import * as net from 'net';
-import { keepRawForAudit, purgeExpiredRawAudit, RAW_MIME_MAX_BYTES, verifyRawMessage } from '../services/mail-auth.service';
+import { decodeRawBase64, keepRawForAudit, purgeExpiredRawAudit, RAW_MIME_MAX_BYTES, verifyRawMessage } from '../services/mail-auth.service';
 import { EVENT_TO_STATUS, isTerminal } from '../domain/status';
 
 const router = Router();
@@ -31,19 +31,10 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
 
   const { to, token: bodyToken, from, sender, subject, text, html, bodyText, bodyHtml, messageId, receivedAt, raw, rawBase64, senderIp } = req.body || {};
   // rawBase64 wins over raw: it is byte-exact, while a JSON string can't carry an 8-bit non-UTF-8 body (DKIM would fail).
-  let rawMime: Buffer | string | undefined = typeof raw === 'string' ? raw : undefined;
-  if (typeof rawBase64 === 'string') {
-    const b64 = rawBase64.replace(/\s+/g, '');
-    const decoded = Buffer.from(b64, 'base64');
-    // Buffer.from silently drops bad input; a canonical round trip proves nothing was lost
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || decoded.toString('base64') !== b64) {
-      res.status(400).json({ error: 'rawBase64 is not valid base64' });
-      return;
-    }
-    rawMime = decoded;
-  }
-  // Measured after decoding: the parser limit bounds memory, this bounds the message itself.
-  if (rawMime && Buffer.byteLength(rawMime) > RAW_MIME_MAX_BYTES) {
+  // Both become bytes and are measured decoded, before any token work. Bad base64 throws a 400 (exposed by the error handler).
+  const rawBytes = typeof rawBase64 === 'string' ? decodeRawBase64(rawBase64) : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : undefined;
+  const rawMime = rawBytes?.length ? rawBytes : undefined; // empty = no raw message (unverified claim)
+  if (rawMime && rawMime.byteLength > RAW_MIME_MAX_BYTES) {
     res.status(413).json({ error: `raw message exceeds ${RAW_MIME_MAX_BYTES} bytes` });
     return;
   }
