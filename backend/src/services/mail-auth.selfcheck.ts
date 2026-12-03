@@ -84,8 +84,10 @@ async function main() {
   const manySealed = await seal(many.signatures + base, 'google.com', 'arc', keys.google.pem, AAR_ODA);
   const manyRes = await verifyRawMessage(manySealed, resolver as any);
   assert.ok((manyRes.detail.dkimCapNeutral as number) >= 1, 'signatures past the cap come back neutral');
-  assert.strictEqual(manyRes.authTier, 'lowest', 'capped (neutral) DKIM never reads as a pass');
   assert.strictEqual(manyRes.arcResult, 'pass', 'AMS still verified despite 25 DKIM signatures');
+  assert.strictEqual(manyRes.authTier, 'medium', 'capped-neutral DKIM + trusted ARC -> medium (AMS is exempt from the cap)');
+  assert.strictEqual(manyRes.viaArc, true, 'that medium rests on ARC, not the capped DKIM');
+  assert.strictEqual(await tierOf(many.signatures + base), 'lowest', 'capped-neutral DKIM without trusted ARC -> lowest');
   assert.ok(((manyRes.detail.arc as any).chain as any[]).some((c) => c.i === 1), 'ARC chain persisted (non-enumerable on the result)');
 
   // A broken DKIM signature on forwarded mail: trusted ARC carries it to medium
@@ -105,7 +107,12 @@ async function main() {
     const sig = await dkimSign(bytes, { signatureData: [{ signingDomain: 'company.com', selector: 's1', privateKey: keys.company.pem }] });
     const signedBytes = Buffer.concat([Buffer.from(sig.signatures), bytes]);
     assert.strictEqual((await verifyRawMessage(signedBytes, resolver as any)).authTier, 'medium', `${f}: signed bytes -> medium`);
-    const tampered = Buffer.concat([signedBytes, Buffer.from('P.S. reply to win a prize')]);
+    // Flip one byte inside the body (not appended: an l= signature would ignore bytes past its length)
+    const tampered = Buffer.from(signedBytes);
+    const bodyStart = tampered.indexOf('\r\n\r\n') + 4;
+    let at = bodyStart + Math.floor((tampered.length - bodyStart) / 2);
+    while ([0x0d, 0x0a, 0x20, 0x09].includes(tampered[at])) at++; // whitespace changes can vanish under relaxed canonicalisation
+    tampered[at] ^= 0x01;
     assert.strictEqual((await verifyRawMessage(tampered, resolver as any)).authTier, 'lowest', `${f}: body tamper -> lowest`);
     if (f.startsWith('latin1')) {
       // Lossy transport: ISO-8859-1 bytes forced through a UTF-8 JSON string no longer match the body hash

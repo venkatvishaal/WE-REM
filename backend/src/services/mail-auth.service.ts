@@ -8,7 +8,8 @@ import type { AuthenticateResult, DNSResolver } from 'mailauth';
 import { dbRun } from '../db/database';
 import { activeKeyId, encrypt } from '../utils/crypto';
 
-export type MailAuthTier = 'medium' | 'lowest' | 'unknown';
+// `low` is kept in the vocabulary (stored rows, other sources) even though webhook verification no longer emits it.
+export type MailAuthTier = 'medium' | 'low' | 'lowest' | 'unknown';
 
 export interface MailAuthSummary {
   authTier: MailAuthTier;
@@ -20,7 +21,7 @@ export interface MailAuthSummary {
 
 /** Confidence cap applied to forwarded-ingest evidence per tier. */
 export function tierCap(tier?: MailAuthTier): number {
-  return tier === 'medium' ? 0.85 : 0.75;
+  return tier === 'medium' ? 0.85 : tier === 'low' ? 0.8 : 0.75;
 }
 
 // Sealers whose ARC we accept as the forwarding hop. gmail.com is a mailbox, not a sealer.
@@ -30,7 +31,7 @@ export const ARC_SEALER_ALLOWLIST = [
   'pphosted.com', 'proofpoint.com', 'mimecast.com', 'iphmx.com', 'ironport.com',
 ];
 
-export const RAW_MIME_MAX_BYTES = 1024 * 1024;
+export const RAW_MIME_MAX_BYTES = 1_000_000;
 const RAW_AUDIT_TTL_MS = 7 * 24 * 3600 * 1000;
 
 function onAllowlist(domain: string): boolean {
@@ -104,7 +105,8 @@ export async function verifyRawMessage(raw: string | Buffer | undefined, resolve
   // A trusted sealer with oda=1 certifies it authenticated the origin, so it stands in for a DKIM signature that
   // forwarding broke (body mangling, retired selector): trusted ARC is `medium` whatever the original DKIM says.
   const trustedArc = arc.ok && !sealErrors.length;
-  const authTier: MailAuthTier = capNeutral ? 'lowest' : dkimPass || trustedArc ? 'medium' : 'lowest';
+  // The AMS is exempt from the signature cap, so capped-neutral DKIM with trusted ARC still holds: only without ARC is it lowest.
+  const authTier: MailAuthTier = dkimPass || trustedArc ? 'medium' : 'lowest';
   return {
     authTier,
     dkimResult: dkimPass ? 'pass' : dkimFail ? 'fail' : sigs[0]?.result || 'none',
@@ -112,7 +114,10 @@ export async function verifyRawMessage(raw: string | Buffer | undefined, resolve
     rawSha256: crypto.createHash('sha256').update(raw).digest('hex'),
     viaArc: authTier === 'medium' && !dkimPass,
     detail: {
-      ipSource: senderIp ? 'relay' : 'received-header',
+      // SPF is recorded, never enforced. senderIp is unauthenticated relay input; without it mailauth may find no IP
+      // at all (non-standard Received `from` clause), so an empty SPF is stored as null, never read as a pass.
+      spf: res.spf ? res.spf.status?.result ?? null : null,
+      spfIpSource: senderIp ? 'relay-unverified' : res.spf ? 'received-header' : 'none',
       dkim: sigs,
       dkimCapNeutral: capNeutral,
       arc: {

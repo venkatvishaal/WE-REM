@@ -106,7 +106,23 @@ const app = require('../index').default;
     // Forwarding webhook: its own parser takes a 200 KB envelope (global default is 100 KB); raw over 1 MB is a 413
     const post = (body: unknown) => fetch(`${base}/api/ingest/forward`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.strictEqual((await post({ raw: 'x'.repeat(200_000) })).status, 400, 'webhook parses a 200 KB envelope (then wants a token)');
-    assert.strictEqual((await post({ token: 'abc', raw: 'x'.repeat(1_100_000) })).status, 413, 'raw MIME over 1 MB -> 413');
+    // Boundary cases with a real forwarding token, so the size check is what decides
+    const { upsertUser } = require('../services/user.service');
+    const fwdUser = await upsertUser('bootstrap-forward@example.com');
+    const fwdToken = 'a1b2c3d4e5f6a7b8c9d0e1f2';
+    await dbRun(`UPDATE users SET forwarding_token = ? WHERE id = ?`, [fwdToken, fwdUser]);
+    const head = Buffer.from('From: a@b.example\r\nSubject: s\r\n\r\n');
+    const mime = (total: number) => Buffer.concat([head, Buffer.alloc(total - head.length, 0x61)]);
+    const exactly1MB = mime(1_000_000);
+    assert.strictEqual(exactly1MB.length, 1_000_000);
+    const atLimit = await post({ token: fwdToken, rawBase64: exactly1MB.toString('base64'), subject: 's' });
+    assert.notStrictEqual(atLimit.status, 413, 'rawBase64 decoding to exactly 1 MB is accepted (1.33 MB encoded)');
+    assert.strictEqual(atLimit.status, 200, `rawBase64 at the limit is processed (got ${atLimit.status})`);
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: mime(1_010_000).toString('base64') })).status, 413, 'rawBase64 decoding to 1.01 MB -> 413 from the handler');
+    assert.strictEqual((await post({ token: fwdToken, raw: 'x'.repeat(1_010_000) })).status, 413, 'raw string of 1.01 MB -> 413 from the handler');
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: 'not*base64!' })).status, 400, 'invalid base64 -> 400, never silently truncated');
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: 'x'.repeat(1_700_000) })).status, 413, 'envelope over 1.6 MB -> 413 from body-parser');
+    await dbRun(`DELETE FROM users WHERE id = ?`, [fwdUser]);
     assert.strictEqual((await fetch(`${base}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ x: 'y'.repeat(200_000) }) })).status, 413, 'other routes keep the 100 KB default');
   } finally {
     server.close();
