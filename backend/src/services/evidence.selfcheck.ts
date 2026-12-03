@@ -422,6 +422,37 @@ const verdict = (event: string, quote: string, confidence = 0.95, extra: Record<
   assert.deepStrictEqual(evicted.map((r: any) => r.id), ['ev-1'], 'the audit sample is evicted, not the oldest real item');
   assert.strictEqual((await dbGet(`SELECT status FROM review_items WHERE id = 'ev-0'`))?.status, 'open', 'oldest real item kept');
 
+  // Portal shape check: a page that suddenly shows mostly different rows is held for review, not applied
+  {
+    const { syncExtensionApplications, shapeChanged } = require('./portal-sync.service');
+    assert.strictEqual(shapeChanged([], ['x']), false, 'first sync is never held');
+    assert.strictEqual(shapeChanged(['a', 'b'], ['a']), false, 'keeping half is fine (one moved tab)');
+    assert.strictEqual(shapeChanged(['a', 'b', 'c'], ['a']), true, 'keeping under half is held');
+    assert.strictEqual(shapeChanged(['a', 'b'], []), true, 'an empty page replacing known rows is held');
+
+    const SH = await upsertUser('shape@example.com');
+    const page = 'https://shape.example/candidate/applications?tab=submitted';
+    const rows = (ids: string[], statusRaw: string) => ids.map((r) => ({ jobTitle: `Role ${r}`, requisitionId: r, statusRaw, statusElement: 'status_field', appliedDate: '2026-06-01' }));
+    const sync = (url: string, ids: string[], statusRaw = 'Submitted', opts?: object) =>
+      syncExtensionApplications(SH, { sourceUrl: url, platform: 'Test', companyHint: 'ShapeCo', applications: rows(ids, statusRaw) }, opts);
+    const appCount = async () => Number((await dbGet(`SELECT COUNT(*) AS c FROM applications WHERE user_id = ?`, [SH]))?.c);
+
+    const first = await sync(page, ['R1', 'R2', 'R3']);
+    assert.strictEqual(first.newlyImported, 3, 'first sync imports');
+    const held = await sync(page, ['R7', 'R8', 'R9'], 'Not selected');
+    assert.strictEqual(held.review, 1, 'shape change -> one review item');
+    assert.ok(held.details.every((d: any) => d.action === 'held'), 'every row held');
+    assert.strictEqual(await appCount(), 3, 'nothing applied while held');
+    const item = await dbGet(`SELECT payload_json FROM review_items WHERE user_id = ? AND kind = 'portal_shape_changed' AND status = 'open'`, [SH]);
+    assert.ok(item, 'portal_shape_changed review queued');
+    const confirmed = await syncExtensionApplications(SH, JSON.parse(item.payload_json).syncPayload, { trustShape: true });
+    assert.strictEqual(confirmed.newlyImported, 3, 'confirming applies the held rows');
+    const grown = await sync(page, ['R7', 'R8', 'R9', 'R10']);
+    assert.strictEqual(grown.review, 0, 'a superset (new application) is not held');
+    const otherTab = await sync('https://shape.example/candidate/applications?tab=inactive', ['R20', 'R21']);
+    assert.strictEqual(otherTab.review, 0, 'another tab is another page, compared only with itself');
+  }
+
   await closeDb();
   console.log('evidence self-check: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

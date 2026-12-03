@@ -68,6 +68,23 @@ const app = require('../index').default;
   const { applyEvidence } = require('./evidence.service');
   await applyEvidence(A, { source: 'agent', sourceId: 'undo-later', event: 'INTERVIEW_INVITED', applicationId: aApp.id, occurredAt: new Date().toISOString(), confidence: 0.99 });
   assert.strictEqual((await call(A, 'GET', `/api/applications/${aApp.id}`)).json.status, 'interview', 'a real later event applies after the undo');
+
+  // Held portal sync (shape changed): only confirm/ignore are valid; confirm applies the held rows
+  {
+    const { syncExtensionApplications } = require('./portal-sync.service');
+    const H = await upsertUser('held-sync@example.com');
+    const url = 'https://held.example/apps';
+    const rowsOf = (ids: string[]) => ids.map((r) => ({ jobTitle: `Held ${r}`, requisitionId: r, statusRaw: 'Submitted', statusElement: 'status_field' }));
+    await syncExtensionApplications(H, { sourceUrl: url, platform: 'Test', companyHint: 'HeldCo', applications: rowsOf(['H1', 'H2']) });
+    await syncExtensionApplications(H, { sourceUrl: url, platform: 'Test', companyHint: 'HeldCo', applications: rowsOf(['H8', 'H9']) });
+    const held = (await call(H, 'GET', '/api/reviews')).json.data.find((r: any) => r.kind === 'portal_shape_changed');
+    assert.ok(held, 'held sync shows in the review queue');
+    assert.strictEqual((await call(B, 'POST', `/api/reviews/${held.id}/resolve`, { action: 'confirm' })).status, 404, 'another user cannot resolve it');
+    assert.strictEqual((await call(H, 'POST', `/api/reviews/${held.id}/resolve`, { action: 'link' })).status, 400, 'link is not a valid action for a held sync');
+    assert.strictEqual((await call(H, 'POST', `/api/reviews/${held.id}/resolve`, { action: 'confirm' })).status, 200);
+    const titles = (await call(H, 'GET', '/api/applications?search=Held')).json.data.map((x: any) => x.job_title).sort();
+    assert.deepStrictEqual(titles, ['Held H1', 'Held H2', 'Held H8', 'Held H9'], 'confirm applied the held rows');
+  }
   assert.strictEqual((await call(A, 'POST', `/api/applications/${bApp.id}/notes`, { content: 'hi' })).status, 404);
   assert.strictEqual((await call(A, 'DELETE', `/api/applications/${bApp.id}`)).status, 404);
   assert.strictEqual((await call(A, 'GET', '/api/stats')).json.total, 1);

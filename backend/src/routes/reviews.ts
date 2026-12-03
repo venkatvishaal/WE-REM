@@ -16,6 +16,7 @@ import {
   isEventType,
   EVENT_TO_STATUS,
 } from '../domain/status';
+import { syncExtensionApplications } from '../services/portal-sync.service';
 
 const router = Router();
 
@@ -128,6 +129,15 @@ async function resolveOneItem(
       });
       await replayApplicationFromTimeline(targetAppId, userId, { suppressNotifications: true });
       applicationId = targetAppId;
+    }
+  } else if (item.kind === 'portal_shape_changed') {
+    // The whole held sync is one decision: confirm applies it (and makes it the page's new shape), ignore drops it
+    if (action === 'confirm') {
+      const held = (payload as any).syncPayload;
+      if (!Array.isArray(held?.applications)) throw Object.assign(new Error('Held sync payload missing'), { statusCode: 400 });
+      await syncExtensionApplications(userId, held, { trustShape: true });
+    } else if (action !== 'ignore') {
+      throw Object.assign(new Error('Confirm the new rows or ignore them'), { statusCode: 400 });
     }
   } else if (item.kind === 'resurrection' && action === 'confirm') {
     // 30 Confirming a resurrection explicitly authorizes leaving the terminal state as USER_CORRECTION

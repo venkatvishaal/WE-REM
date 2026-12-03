@@ -9,6 +9,7 @@ import { notifyStatusChange, dispatch } from './notification.service';
 import { applyEvidence, Evidence, EvidenceResult, queueReview, AUTO_APPLY_CONFIDENCE } from './evidence.service';
 import { certainPortalEvent, EventType, EVENT_TO_STATUS, isTerminal, STATUS_LABELS, Status } from '../domain/status';
 import { classifyPortalObservation, isGeminiEnabled, ClassifierUnavailable } from './gemini-classifier.service';
+import { getSetting, setSetting } from './user.service';
 
 // ── Types ──────────────────────────────────────────────────────
 export interface ExtensionApplication {
@@ -38,7 +39,7 @@ export interface SyncPayload {
   applications: ExtensionApplication[];
 }
 
-export type SyncAction = 'created' | 'updated' | 'duplicate' | 'recorded' | 'review_required' | 'ignored';
+export type SyncAction = 'created' | 'updated' | 'duplicate' | 'recorded' | 'review_required' | 'ignored' | 'held';
 
 export interface SyncResult {
   matched: number;
@@ -243,9 +244,57 @@ async function applyRow(userId: string, payload: SyncPayload, app: ExtensionAppl
   return { r: { ...decisive, applicationId: applicationId || decisive.applicationId }, key };
 }
 
+// ── Shape check ────────────────────────────────────────────────
+// A detector that misreads a portal returns plausible-looking wrong rows, and those would become the new truth
+// (and future match keys) without anyone noticing. Each page's last accepted row set is kept per exact URL
+// (tabs like ?tab=inactive are different pages); a sync that keeps under half of it is held for review.
+const rowIdentity = (app: Pick<ExtensionApplication, 'requisitionId' | 'jobTitle'>) =>
+  app.requisitionId?.trim().toLowerCase() || app.jobTitle.toLowerCase().replace(/\s+/g, ' ').trim();
+
+function shapeKey(sourceUrl: string): string | undefined {
+  try {
+    const u = new URL(sourceUrl);
+    u.hash = '';
+    return `portal_shape:${crypto.createHash('sha1').update(u.toString()).digest('hex').slice(0, 20)}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export function shapeChanged(before: string[], incoming: string[]): boolean {
+  if (before.length < 2) return false;
+  const now = new Set(incoming);
+  return before.filter((id) => now.has(id)).length * 2 < before.length;
+}
+
 // ── Sync from extension ─────────────────────────────────────────
-export async function syncExtensionApplications(userId: string, payload: SyncPayload): Promise<SyncResult> {
+export async function syncExtensionApplications(userId: string, payload: SyncPayload, opts: { trustShape?: boolean } = {}): Promise<SyncResult> {
   const result: SyncResult = { matched: 0, updated: 0, unmatched: 0, newlyImported: 0, review: 0, details: [] };
+  const rows = payload.applications.slice(0, 200).filter((app) => app?.jobTitle && typeof app.statusRaw === 'string');
+  const incoming = [...new Set(rows.map(rowIdentity))].sort();
+  const key = shapeKey(payload.sourceUrl);
+  if (key && !opts.trustShape) {
+    const before: string[] = JSON.parse((await getSetting(userId, key)) || '[]');
+    if (shapeChanged(before, incoming)) {
+      const kept = before.filter((id) => incoming.includes(id)).length;
+      await queueReview(userId, {
+        source: 'portal',
+        sourceId: `shape:${key}:${crypto.createHash('sha1').update(incoming.join('|')).digest('hex').slice(0, 12)}`,
+        event: 'STATUS_UNCLEAR',
+        company: payload.companyHint,
+        portalUrl: payload.sourceUrl,
+        occurredAt: new Date().toISOString(),
+        reason: `Portal page changed shape: ${incoming.length} rows, ${kept} of ${before.length} match what we saw before`,
+        syncPayload: payload,
+        shapeBefore: before,
+        shapeIncoming: incoming,
+      } as Evidence, 'portal_shape_changed');
+      result.review = 1;
+      result.details = rows.map((app) => ({ jobTitle: app.jobTitle, action: 'held' as SyncAction, statusRaw: app.statusRaw, reason: 'page changed shape; waiting for your review' }));
+      return result;
+    }
+  }
+  if (key && incoming.length) await setSetting(userId, key, JSON.stringify(incoming));
   for (const app of payload.applications.slice(0, 200)) {
     if (!app?.jobTitle || typeof app.statusRaw !== 'string') continue;
     const { r } = await applyRow(userId, payload, app, payload.companyHint?.trim() || undefined);

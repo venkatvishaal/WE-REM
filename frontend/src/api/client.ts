@@ -89,7 +89,7 @@ export interface TimelineEvent {
 
 export interface ReviewItem {
   id: string;
-  kind: 'uncertain' | 'ambiguous_status' | 'unmatched' | 'weak_match' | 'no_company' | 'header_uncertain' | 'merge_proposal' | 'resurrection' | 'low_confidence_sample' | 'ingest_untrusted_terminal';
+  kind: 'uncertain' | 'ambiguous_status' | 'unmatched' | 'weak_match' | 'no_company' | 'header_uncertain' | 'merge_proposal' | 'resurrection' | 'low_confidence_sample' | 'ingest_untrusted_terminal' | 'portal_shape_changed';
   groupKey?: string;
   source: string;
   created_at: string;

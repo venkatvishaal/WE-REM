@@ -14,6 +14,7 @@ const KIND_TEXT: Record<ReviewItem['kind'], string> = {
   resurrection: 'A newer forward update arrived after a terminal status. Confirming will intentionally reopen this application and undo the prior terminal decision.',
   low_confidence_sample: 'Sampled low-confidence extraction for human audit so edge cases stay visible.',
   ingest_untrusted_terminal: 'A forwarded email proposed closing this application. Confirm manually before applying a terminal verdict.',
+  portal_shape_changed: 'This portal page suddenly shows mostly different applications than last time, which usually means it was read wrongly. Nothing was changed. Apply the new rows only if the page really changed.',
 };
 
 function when(iso?: string) {
@@ -191,6 +192,14 @@ export default function ReviewQueue({ onChange }: { onChange?: (count: number) =
                       {item.evidence && item.evidence !== item.subject && <div className="text-caption" style={{ fontStyle: 'italic' }}>Evidence: “{item.evidence}”</div>}
                       {item.reason && <div className="text-caption" style={{ color: 'var(--text-muted)' }}>Why: {item.reason}</div>}
 
+                      {item.kind === 'portal_shape_changed' ? (
+                        <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap', marginTop: 'var(--space-3)' }}>
+                          <button className="btn btn-primary btn-sm" disabled={busy === item.id} onClick={() => resolve(item, 'confirm')}>
+                            Apply new rows
+                          </button>
+                          <button className="btn btn-ghost btn-sm" disabled={busy === item.id} onClick={() => resolve(item, 'ignore')}>Ignore</button>
+                        </div>
+                      ) : (<>
                       <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap', alignItems: 'center', marginTop: 'var(--space-3)' }}>
                         <label className="text-caption" htmlFor={`app-${item.id}`}>Application</label>
                         <select id={`app-${item.id}`} className="select" style={{ maxWidth: 260 }} value={linkTo}
@@ -229,6 +238,7 @@ export default function ReviewQueue({ onChange }: { onChange?: (count: number) =
                         <button className="btn btn-ghost btn-sm" disabled={busy === item.id} onClick={() => resolve(item, 'ignore')}>Ignore</button>
                         <button className="btn btn-ghost btn-sm" disabled={busy === item.id} onClick={() => resolve(item, 'not_job')}>Not job-related</button>
                       </div>
+                      </>)}
                     </div>
                   );
                 })}
