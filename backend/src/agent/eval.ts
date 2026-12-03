@@ -172,6 +172,7 @@ async function runSuite(
     flipped: boolean;
   }> = [];
   const thoughts: number[] = [];
+  const answeredBy = new Set<string>();
 
   for (const c of cases) {
     const runOutcomes: Array<{ got: string; conf: number; downgraded?: string }> = [];
@@ -202,6 +203,7 @@ async function runSuite(
         runOutcomes.push({ got: 'NO_ANSWER', conf: 0 });
         continue;
       }
+      answeredBy.add(v.model);
       if (typeof v.thoughtsTokens === 'number') thoughts.push(v.thoughtsTokens);
       if (v.downgraded) droppedByReason.validator_downgraded++;
       if (v.confidence < REVIEW_CONFIDENCE) droppedByReason.below_floor++;
@@ -286,7 +288,7 @@ async function runSuite(
   console.log(`Auto-apply FP rate:          ${(autoFpRate * 100).toFixed(1)}% (${autoFalsePositives}/${autoApplied.length})`);
 
   const meanThoughts = thoughts.length ? thoughts.reduce((a, b) => a + b, 0) / thoughts.length : 0;
-  const metrics: SuiteMetrics = { accuracy, macroPrecision, macroRecall, flipRate, meanThoughts, answered: thoughts.length };
+  const metrics: SuiteMetrics = { accuracy, macroPrecision, macroRecall, flipRate, meanThoughts, answered: thoughts.length, models: [...answeredBy] };
 
   if (rebaseline) {
     // Floors are never rewritten here (variance must not leak into a floor). Model ids and the confidence
@@ -319,7 +321,7 @@ async function runSuite(
   return { passed: failures.length === 0, failures, metrics };
 }
 
-interface SuiteMetrics { accuracy: number; macroPrecision: number; macroRecall: number; flipRate: number; meanThoughts: number; answered: number }
+interface SuiteMetrics { accuracy: number; macroPrecision: number; macroRecall: number; flipRate: number; meanThoughts: number; answered: number; models: string[] }
 
 /** Runs the suite once per thinking level and names the lowest level that clears every baseline floor. */
 async function thinkingSweep(levels: string[], suites: EvalSuiteName[], runs: number): Promise<void> {
@@ -334,12 +336,12 @@ async function thinkingSweep(levels: string[], suites: EvalSuiteName[], runs: nu
       // Above minimal, zero thought tokens means the level was silently ignored by the model
       const accepted = level === 'minimal' || m.meanThoughts > 0;
       ok = ok && res.passed && accepted;
-      table.push(`${level.padEnd(8)} ${s.padEnd(8)} acc=${(m.accuracy * 100).toFixed(1)}% P=${(m.macroPrecision * 100).toFixed(1)}% R=${(m.macroRecall * 100).toFixed(1)}% flip=${(m.flipRate * 100).toFixed(1)}% thoughts=${m.meanThoughts.toFixed(0)} accepted=${accepted} ${res.passed ? 'PASS' : `FAIL (${res.failures.join('; ')})`}`);
+      table.push(`${level.padEnd(8)} ${s.padEnd(8)} acc=${(m.accuracy * 100).toFixed(1)}% P=${(m.macroPrecision * 100).toFixed(1)}% R=${(m.macroRecall * 100).toFixed(1)}% flip=${(m.flipRate * 100).toFixed(1)}% thoughts=${m.meanThoughts.toFixed(0)} accepted=${accepted} model=${m.models.join('+') || 'none'} ${res.passed ? 'PASS' : `FAIL (${res.failures.join('; ')})`}`);
     }
     if (ok && !pick) pick = level;
   }
   console.log(`\n── Thinking-level sweep ──\n${table.join('\n')}`);
-  console.log(pick ? `\n[Eval] Lowest level at/above baseline: ${pick} (set DEFAULT_THINKING_LEVEL to ship it)` : '\n[Eval] No level cleared the baseline');
+  console.log(pick ? `\n[Eval] Lowest level at/above baseline: ${pick} (ship it per model: GEMINI_THINKING_LEVELS=<model>=<level>, for the model shown in its rows)` : '\n[Eval] No level cleared the baseline');
 }
 
 (async () => {

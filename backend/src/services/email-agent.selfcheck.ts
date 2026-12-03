@@ -223,4 +223,25 @@ const a_enverus = agent.analyze({
 assert.strictEqual(a_enverus.jobTitle, 'Technical Product Intern – GenAI');
 console.log('✓ Siemens, Qualcomm, Enverus greeting/role/en-dash extraction passed');
 
+// Per-model thinking level: global override > per-model map > default; bad values fall through
+{
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { thinkingLevelFor, DEFAULT_THINKING_LEVEL } = require('../config/models');
+  const saved = { g: process.env.GEMINI_THINKING_LEVEL, m: process.env.GEMINI_THINKING_LEVELS };
+  delete process.env.GEMINI_THINKING_LEVEL;
+  process.env.GEMINI_THINKING_LEVELS = 'gemini-4-hydrogen=low, gemini-3.8-flash=bogus';
+  assert.strictEqual(thinkingLevelFor('gemini-4-hydrogen'), 'low', 'per-model level');
+  assert.strictEqual(thinkingLevelFor('models/gemini-4-hydrogen'), 'low', 'models/ prefix ignored');
+  assert.strictEqual(thinkingLevelFor('gemini-3.8-flash'), DEFAULT_THINKING_LEVEL, 'invalid per-model value falls back');
+  assert.strictEqual(thinkingLevelFor('gemini-3.5-flash-lite'), DEFAULT_THINKING_LEVEL, 'unlisted model uses default');
+  process.env.GEMINI_THINKING_LEVEL = 'HIGH';
+  assert.strictEqual(thinkingLevelFor('gemini-4-hydrogen'), 'high', 'global override wins (case-insensitive)');
+  process.env.GEMINI_THINKING_LEVEL = 'nonsense';
+  assert.strictEqual(thinkingLevelFor('gemini-4-hydrogen'), 'low', 'invalid override falls through to per-model');
+  for (const [k, v] of [['GEMINI_THINKING_LEVEL', saved.g], ['GEMINI_THINKING_LEVELS', saved.m]] as const) {
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+  console.log('✓ Per-model thinking level precedence');
+}
+
 console.log('\n[EmailAgent SelfCheck] ALL TESTS (INCLUDING ACCENTURE & NO-REPLY REAL-WORLD SCENARIOS) PASSED PERFECTLY!');

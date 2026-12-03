@@ -41,6 +41,23 @@ export function getModelLadder(): string[] {
   return valid;
 }
 
+/** Thinking depth is an eval variable per model: the sweep (eval.ts --thinking-levels) picks the lowest that holds the baseline. */
+export const THINKING_LEVELS = ['minimal', 'low', 'medium', 'high'] as const;
+// Sweep 2026-12-03 ran on gemini-3.5-flash-lite only (the primary was quota-limited); re-run per model when quota allows.
+export const DEFAULT_THINKING_LEVEL = 'minimal';
+
+/**
+ * Level for one model. Precedence: GEMINI_THINKING_LEVEL (global override, set by the sweep), then
+ * GEMINI_THINKING_LEVELS ("model=level,model=level"), then the default. Invalid values fall through.
+ */
+export function thinkingLevelFor(model: string): string {
+  const valid = (v?: string) => (v && (THINKING_LEVELS as readonly string[]).includes(v.trim().toLowerCase()) ? v.trim().toLowerCase() : undefined);
+  const perModel = (process.env.GEMINI_THINKING_LEVELS || '').split(',')
+    .map((pair) => pair.split('='))
+    .find(([m]) => m?.trim().replace(/^models\//, '') === model.replace(/^models\//, ''))?.[1];
+  return valid(process.env.GEMINI_THINKING_LEVEL) || valid(perModel) || DEFAULT_THINKING_LEVEL;
+}
+
 export function getPrimaryModel(): string {
   return getModelLadder()[0];
 }
