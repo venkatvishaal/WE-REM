@@ -18,7 +18,7 @@
     "eval:agent": "ts-node --transpile-only src/agent/eval.ts --live --runs 3"
   },
   "dependencies": {
-    "@electric-sql/pglite": "^0.6.0",
+    "@electric-sql/pglite": "^0.6.1",
     "@google/genai": "^3.6.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
@@ -29,7 +29,7 @@
     "pg": "^8.23.1",
     "playwright": "^1.65.1",
     "postal-mime": "^4.2.1",
-    "sql.js": "^1.12.0"
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
@@ -37,7 +37,7 @@
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^20.11.30",
     "@types/pg": "^8.23.1",
-    "@types/sql.js": "^1.4.11",
+    "@types/sql.js": "^1.16.1",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.4.3"
