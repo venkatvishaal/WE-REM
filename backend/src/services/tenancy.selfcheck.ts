@@ -92,6 +92,13 @@ const app = require('../index').default;
   const phoneRe = /\+?\d[\d\s().-]{8,}\d/;
   assert.ok(!emailRe.test(piiParts.head) && !phoneRe.test(piiParts.head), '23 head redacted before split');
   assert.ok(!emailRe.test(piiParts.tail || '') && !phoneRe.test(piiParts.tail || ''), '23 tail redacted before split');
+  // 23 Redaction stays linear: a 1 MB unbroken token (inline base64, no '@') must not stall the server
+  const { redactPiiBeforeStore } = require('./monitor.service');
+  const t0 = Date.now();
+  redactPiiBeforeStore('a'.repeat(1_000_000));
+  redactPiiBeforeStore('1 '.repeat(500_000) + 'x');
+  assert.ok(Date.now() - t0 < 1000, `23 redaction of 1 MB took ${Date.now() - t0} ms (must be linear)`);
+  assert.strictEqual(redactPiiBeforeStore('mail first.last+jobs@mail.corp.example.co.uk now'), 'mail [email] now', '23 multi-label domain still redacted');
   assert.ok(storedBody('Thanks', '<a href="https://acme.wd1.myworkdayjobs.com/en-US/Ext/userHome">').endsWith('https://acme.wd1.myworkdayjobs.com/Ext/userHome'), 'portal link kept from HTML');
 
   // Key_id encryption rotation (§11.4) + Extension pairing & device token revocation (§8.2-8.3)

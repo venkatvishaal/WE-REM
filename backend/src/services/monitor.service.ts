@@ -14,9 +14,11 @@ const lastActiveSyncAttempt = new Map<string, number>(); // per-user cooldown fo
 
 /** 23 Redact PII (emails & phone numbers) BEFORE splitting so stored slices contain neither. */
 export function redactPiiBeforeStore(text: string): string {
+  // Bounded quantifiers (RFC limits: local part ≤ 64, label ≤ 63; phones ≤ ~20 chars) keep this linear.
+  // Unbounded `+` was quadratic on a long token with no '@' (1 MB of base64 took ~7 minutes).
   return text
-    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]')
-    .replace(/(?:\+?\d[\d\s().-]{8,}\d)/g, '[phone]');
+    .replace(/[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}/g, '[email]')
+    .replace(/\+?\d[\d\s().-]{8,20}\d/g, '[phone]');
 }
 
 /** 4.4 / 23 Splits long redacted emails into first 2 KB (head) + last 2 KB (tail) so footer rejections are never truncated. */

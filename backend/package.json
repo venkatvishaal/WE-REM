@@ -28,6 +28,7 @@
     "mailauth": "8.2.0",
     "pg": "^8.23.1",
     "playwright": "^1.65.1",
+    "postal-mime": "^4.2.1",
     "sql.js": "^1.12.0"
   },
   "devDependencies": {

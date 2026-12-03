@@ -137,6 +137,29 @@ const app = require('../index').default;
     const raw200k = head.toString() + 'b'.repeat(200_000);
     assert.strictEqual((await post({ token: fwdToken, raw: raw200k, subject: 's' })).status, 200, '200 KB raw survives the global 100 KB parser');
     assert.strictEqual((await post({ token: fwdToken, rawBase64: 'x'.repeat(2_500_000) })).status, 413, 'envelope over 2.4 MB -> 413 from body-parser');
+    // Raw-only relay (e.g. Cloudflare Email Worker): body, subject, sender and Message-ID come from the MIME itself
+    const rejection = Buffer.from([
+      'From: Acme Careers <careers@acme.example>', 'To: me@example.org', 'Subject: Your application to Acme',
+      'Message-ID: <raw-only-1@acme.example>', 'Date: Tue, 01 Dec 2026 10:00:00 +0000', 'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8', '',
+      'Unfortunately, we will not be moving forward with your application for Software Engineer.', '',
+    ].join('\r\n'));
+    assert.strictEqual((await post({ to: `applications+${fwdToken}@x.example`, rawBase64: rejection.toString('base64') })).status, 200, 'raw-only delivery accepted');
+    const rawOnly = await dbGet<{ subject: string; sender: string; body_text: string }>(
+      `SELECT subject, sender, body_text FROM email_messages WHERE user_id = ? AND gmail_message_id = ?`, [fwdUser, '<raw-only-1@acme.example>'],
+    );
+    assert.strictEqual(rawOnly?.subject, 'Your application to Acme', 'subject back-filled from raw');
+    assert.strictEqual(rawOnly?.sender, 'Acme Careers <careers@acme.example>', 'sender back-filled from raw');
+    assert.ok(/not be moving forward/.test(rawOnly?.body_text || ''), 'body text back-filled from raw');
+    const latin1 = require('fs').readFileSync(require('path').join(__dirname, '../services/fixtures/mail/latin1-8bit.eml'));
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: latin1.toString('base64') })).status, 200);
+    const latin1Row = await dbGet<{ body_text: string }>(`SELECT body_text FROM email_messages WHERE user_id = ? AND gmail_message_id = ?`, [fwdUser, '<a1b2c3.iso@company.com>']);
+    assert.ok((latin1Row?.body_text || '').includes('été retenue'), `ISO-8859-1 body decoded to UTF-8: ${latin1Row?.body_text?.slice(0, 80)}`);
+    // Posted fields still win over the raw ones
+    assert.strictEqual((await post({ token: fwdToken, rawBase64: rejection.toString('base64'), messageId: 'posted-id-1', subject: 'Posted subject', text: 'posted body' })).status, 200);
+    const posted = await dbGet<{ subject: string; body_text: string }>(`SELECT subject, body_text FROM email_messages WHERE user_id = ? AND gmail_message_id = 'posted-id-1'`, [fwdUser]);
+    assert.strictEqual(posted?.subject, 'Posted subject');
+    assert.strictEqual(posted?.body_text, 'posted body');
     await dbRun(`DELETE FROM users WHERE id = ?`, [fwdUser]);
     assert.strictEqual((await fetch(`${base}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ x: 'y'.repeat(200_000) }) })).status, 413, 'other routes keep the 100 KB default');
   } finally {

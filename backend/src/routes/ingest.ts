@@ -8,6 +8,7 @@ import { parseEmail, upsertApplication } from '../services/parser.service';
 import { storedBodyParts } from '../services/monitor.service';
 import { clearImapConfig, loadImapConfig, saveImapConfig, testImapConnection } from '../services/imap.service';
 import * as net from 'net';
+import PostalMime from 'postal-mime';
 import { decodeRawBase64, keepRawForAudit, purgeExpiredRawAudit, RAW_MIME_MAX_BYTES, verifyRawMessage } from '../services/mail-auth.service';
 import { EVENT_TO_STATUS, isTerminal } from '../domain/status';
 
@@ -29,7 +30,8 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
     return;
   }
 
-  const { to, token: bodyToken, from, sender, subject, text, html, bodyText, bodyHtml, messageId, receivedAt, raw, rawBase64, senderIp } = req.body || {};
+  // eslint-disable-next-line prefer-const -- display fields are back-filled from the raw MIME below
+  let { to, token: bodyToken, from, sender, subject, text, html, bodyText, bodyHtml, messageId, receivedAt, raw, rawBase64, senderIp } = req.body || {};
   // rawBase64 wins over raw: it is byte-exact, while a JSON string can't carry an 8-bit non-UTF-8 body (DKIM would fail).
   // Both become bytes and are measured decoded, before any token work. Bad base64 throws a 400 (exposed by the error handler).
   const rawBytes = typeof rawBase64 === 'string' ? decodeRawBase64(rawBase64) : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : undefined;
@@ -52,6 +54,25 @@ export async function handleForwardedEmailWebhook(req: Request, res: Response): 
   if (!user) {
     res.status(404).json({ error: 'Unknown forwarding address' });
     return;
+  }
+
+  // A relay may send only the raw message (e.g. a Cloudflare Email Worker): fill what it left out from the MIME itself.
+  // Same trust as posted fields (display and parsing only); trust still comes from verifyRawMessage alone.
+  if (rawMime) {
+    const mail = await PostalMime.parse(rawMime).catch((err: unknown) => {
+      console.warn('[Ingest] raw MIME could not be parsed:', (err as Error)?.message);
+      return null;
+    });
+    if (mail) {
+      if (!bodyText && !text && !bodyHtml && !html) {
+        text = mail.text || '';
+        html = mail.html || '';
+      }
+      subject = subject || mail.subject;
+      if (!from && !sender && mail.from?.address) from = mail.from.name ? `${mail.from.name} <${mail.from.address}>` : mail.from.address;
+      messageId = messageId || mail.messageId;
+      receivedAt = receivedAt || mail.date;
+    }
   }
 
   const now = new Date().toISOString();
