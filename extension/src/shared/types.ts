@@ -87,6 +87,21 @@ export interface RunDigest {
   authExpired: string[];
   /** Hosts whose page timed out or failed. */
   failed: string[];
+  /** Hosts whose page would not render in a background tab; retried after a short backoff. */
+  hiddenThrottled?: string[];
+}
+
+/** Last background visit per host (chrome.storage.local hostRuns): the snapshot behind each outcome. */
+export interface HostRun {
+  at: string;
+  url: string;
+  outcome: import('./outcome').VisitOutcomeKind | 'api_error';
+  seen: number;
+  /** Applications at the last successful render: tells "empty account" from "page didn't render". */
+  expected?: number;
+  visibilityState: string;
+  rafFrames: number;
+  shimActive: boolean;
 }
 
 export type MessageType =

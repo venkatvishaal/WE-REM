@@ -393,7 +393,8 @@ function bindMainEvents() {
       ? res.error
       : `Checked ${res.synced} page(s): ${res.updated} updated, ${res.review} to review`
         + (res.authExpired.length ? `. Sign in again: ${res.authExpired.join(', ')}` : '')
-        + (res.failed.length ? `. No answer: ${res.failed.join(', ')}` : '');
+        + (res.failed.length ? `. No answer: ${res.failed.join(', ')}` : '')
+        + (res.hiddenThrottled?.length ? `. Won't render in background (retry in 2 h): ${res.hiddenThrottled.join(', ')}` : '');
     render();
   });
 

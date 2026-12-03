@@ -38,6 +38,12 @@ const entryPoints = [
     ...commonConfig,
   },
   {
+    // Separate bundle: it runs in the page's MAIN world, so it must not carry the detector along
+    entryPoints: [path.resolve(__dirname, 'src/content/visibility-shim.ts')],
+    outfile: path.resolve(__dirname, 'dist/content/visibility-shim.js'),
+    ...commonConfig,
+  },
+  {
     entryPoints: [path.resolve(__dirname, 'src/background/service-worker.ts')],
     outfile: path.resolve(__dirname, 'dist/background/service-worker.js'),
     ...commonConfig,

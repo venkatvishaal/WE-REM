@@ -38,6 +38,7 @@ declare namespace chrome {
     function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
     function create(createProperties: { url: string; windowId?: number; active?: boolean }): Promise<Tab>;
     function remove(tabId: number): Promise<void>;
+    function update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<Tab>;
     const onUpdated: {
       addListener(callback: (tabId: number, changeInfo: { status?: string; url?: string }, tab: Tab) => void): void;
     };
@@ -65,6 +66,13 @@ declare namespace chrome {
 
   namespace scripting {
     function executeScript(injection: { target: { tabId: number }; files?: string[] }): Promise<any[]>;
+    function executeScript<T>(injection: { target: { tabId: number }; world?: 'ISOLATED' | 'MAIN'; func: () => T | Promise<T> }): Promise<Array<{ result?: T }>>;
+    interface RegisteredContentScript {
+      id: string; js?: string[]; matches?: string[]; runAt?: 'document_start' | 'document_end' | 'document_idle';
+      world?: 'ISOLATED' | 'MAIN'; allFrames?: boolean; persistAcrossSessions?: boolean;
+    }
+    function registerContentScripts(scripts: RegisteredContentScript[]): Promise<void>;
+    function unregisterContentScripts(filter?: { ids?: string[] }): Promise<void>;
   }
 
   namespace alarms {
@@ -76,7 +84,7 @@ declare namespace chrome {
   }
 
   namespace windows {
-    interface Window { id?: number }
+    interface Window { id?: number; tabs?: chrome.tabs.Tab[] }
     function create(createData: { url?: string; focused?: boolean; state?: 'minimized' | 'normal'; type?: 'normal' | 'popup' }): Promise<Window>;
     function remove(windowId: number): Promise<void>;
   }
@@ -85,6 +93,9 @@ declare namespace chrome {
     interface Permissions { origins?: string[]; permissions?: string[] }
     function contains(permissions: Permissions): Promise<boolean>;
     function request(permissions: Permissions): Promise<boolean>;
+    function getAll(): Promise<Permissions>;
+    const onAdded: { addListener(callback: (permissions: Permissions) => void): void };
+    const onRemoved: { addListener(callback: (permissions: Permissions) => void): void };
   }
 
   namespace cookies {
