@@ -457,8 +457,9 @@ export async function applyEvidence(userId: string, input: Evidence): Promise<Ev
     // Company-only match with several open roles: applying to the first row would silently update the wrong
     // application. Change nothing; the review's confirm/link/create applies it to the role you pick.
     if (weak) {
+      // No applicationId in the result: callers would link the email to that (possibly wrong) role.
       const reviewId = await queueReview(userId, { ...ev, sourceId: `${ev.sourceId}#link` }, 'weak_match', app.id);
-      return { result: 'review_required', applicationId: app.id, statusChanged: false, reviewId };
+      return { result: 'review_required', statusChanged: false, reviewId };
     }
     return updateFromEvidence(userId, app, ev, proposed);
   });

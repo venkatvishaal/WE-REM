@@ -169,11 +169,14 @@ const apply = (m: ReturnType<typeof msg>) => {
   const c = await apply(msg('Thank you for your application', 'Acme Recruiting <jobs@acme.com>', '2026-01-15T05:00:00Z'));
   assert.strictEqual(c.applicationId, b.applicationId, 'same-day duplicate ack merges');
 
-  // Rejection updates the most recently active open application
+  // A rejection naming only the company, with two open roles there, changes neither: it waits in review
   const rejection = msg('Update on your application', 'Acme Recruiting <jobs@acme.com>', '2026-01-20T00:00:00Z', 'Unfortunately, we will not be moving forward with your application.');
   const r = await apply(rejection);
-  assert.strictEqual(r.applicationId, b.applicationId);
-  assert.ok(r.statusChanged);
+  assert.strictEqual(r.applicationId, undefined, 'no application claimed for an ambiguous company-only match');
+  assert.ok(!r.statusChanged);
+  const open = await dbAll(`SELECT status FROM applications WHERE id IN (?, ?)`, [a.applicationId, b.applicationId]);
+  assert.ok(open.every((x: any) => x.status !== 'rejected'), 'neither Acme role was rejected by the ambiguous email');
+  assert.strictEqual((await dbAll(`SELECT id FROM review_items WHERE kind = 'weak_match' AND status = 'open'`)).length, 1, 'one weak_match review queued');
 
   // Reprocessing the same email adds no timeline event
   const before = (await dbAll('SELECT id FROM timeline_events')).length;
