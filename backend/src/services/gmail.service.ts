@@ -11,7 +11,7 @@ export interface GmailTokens {
   id_token?: string | null;
 }
 
-function encryptionKey(): string {
+export function encryptionKey(): string {
   const key = process.env.TOKEN_ENCRYPTION_KEY;
   if (!key || key.length < 16) throw new Error('Set TOKEN_ENCRYPTION_KEY (at least 16 random characters) in .env');
   return key;
