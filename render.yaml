@@ -7,7 +7,12 @@ services:
     plan: starter            # free plan sleeps after 15 min idle, which would stop the Gmail sync loop
     branch: main
     autoDeployTrigger: checksPass  # deploy only after the GitHub Actions CI checks pass
-    buildCommand: cd frontend && npm ci && npm run build && cd ../backend && npm ci && npm run build
+    # Phase 0 spike only (ENABLE_SESSION_LIFE=true): build the extension detector and fetch headless Chromium.
+    buildCommand: >-
+      cd frontend && npm ci && npm run build && cd ../backend && npm ci && npm run build &&
+      if [ "$ENABLE_SESSION_LIFE" = "true" ]; then
+      (cd ../extension && npm install --include=dev --no-save && node build.mjs) &&
+      npx playwright install --only-shell chromium; fi
     startCommand: cd backend && node dist/index.js
     healthCheckPath: /api/health
     envVars:
@@ -35,3 +40,10 @@ services:
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
+      # ── Phase 0 spike (PORTAL_VAULT_PLAN.md). Remove these three when the spike ends. ──
+      - key: ENABLE_SESSION_LIFE     # "true" to run portal session checks every 6 h; anything else = off
+        sync: false
+      - key: SESSION_LIFE_TOKEN      # operator token for /api/spike (32+ random characters)
+        sync: false
+      - key: PLAYWRIGHT_BROWSERS_PATH  # 0 = keep Chromium inside node_modules so it ships from build to runtime
+        value: "0"

@@ -43,7 +43,8 @@ app.use(cors({
 }));
 // The forwarding webhook carries raw MIME (up to 1 MB, plus text/html copies), so it gets its own larger parser below.
 const jsonBody = express.json();
-app.use((req, res, next) => (req.path === '/api/ingest/forward' ? next() : jsonBody(req, res, next)));
+// The ingest webhook reads its raw body; the Phase 0 spike routes parse larger bodies themselves
+app.use((req, res, next) => (req.path === '/api/ingest/forward' || req.path.startsWith('/api/spike/') ? next() : jsonBody(req, res, next)));
 
 // ── Public routes ──────────────────────────────────────────────
 app.get('/api/health', (_req, res) => {
@@ -126,6 +127,11 @@ app.post('/api/telegram/webhook', ah(async (req, res) => {
   await handleTelegramUpdate(req.body).catch((err) => console.error('[Telegram] Webhook error:', err?.message));
   res.sendStatus(200);
 }));
+
+// Phase 0 spike: operator token, not a user session (see routes/spike.ts)
+if (process.env.ENABLE_SESSION_LIFE === 'true') {
+  app.use('/api/spike', require('./routes/spike').default);
+}
 
 // ── Signed-in routes ───────────────────────────────────────────
 app.use('/api', requireUser);
@@ -223,6 +229,7 @@ async function bootstrap() {
   app.listen(PORT, () => {
     console.log(`[Server] Job Tracker API on http://localhost:${PORT}`);
     startMonitoring();
+    if (process.env.ENABLE_SESSION_LIFE === 'true') require('./services/session-life.service').startSessionLife();
   });
   let shuttingDown = false;
   const shutdown = () => {
