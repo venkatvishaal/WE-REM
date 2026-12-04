@@ -1,0 +1,10 @@
+.git
+**/node_modules
+**/dist
+backend/data
+.env
+.env.*
+!.env.example
+*.log
+backend/eval/probe/tenants.json
+backend/eval/probe/probe-results*.json

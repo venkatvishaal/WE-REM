@@ -25,6 +25,15 @@ const SCHEMA_PATH = fs.existsSync(path.resolve(__dirname, 'schema.sql'))
 types.setTypeParser(20, (v) => parseInt(v, 10));
 types.setTypeParser(1700, (v) => parseFloat(v));
 
+/** Neon over WebSockets (port 443) for hosts that block outbound 5432, e.g. Hugging Face Spaces. Same API as pg's Pool. */
+function neonWebSocketPool(): Pool {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const neon = require('@neondatabase/serverless');
+  neon.types.setTypeParser(20, (v: string) => parseInt(v, 10));
+  neon.types.setTypeParser(1700, (v: string) => parseFloat(v));
+  return new neon.Pool({ connectionString: process.env.DATABASE_URL, max: 5 }) as Pool;
+}
+
 type QueryFn = (sql: string, params: any[]) => Promise<{ rows: any[] }>;
 export type DbDialect = 'postgres' | 'pglite';
 
@@ -692,7 +701,7 @@ export async function initDb(dataDir = process.env.PGLITE_DIR || path.resolve(__
 
     try {
       if (usePg) {
-        const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+        const pool = process.env.DATABASE_OVER_WEBSOCKET === 'true' ? neonWebSocketPool() : new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
         pool.on('connect', (c) => { c.query(`SET TIME ZONE 'UTC'`).catch(() => {}); });
         builtDriver = {
           dialect: 'postgres',

@@ -1,3 +1,14 @@
+---
+# Hugging Face Spaces settings (ignored elsewhere): build the root Dockerfile, send traffic to port 7860
+title: WE-REM
+emoji: 📋
+colorFrom: indigo
+colorTo: blue
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # WE-REM: A Unified Platform for Managing Applications for Job Seekers
 
 [![CI](https://github.com/venkatvishaal/WE-REM/actions/workflows/ci.yml/badge.svg)](https://github.com/venkatvishaal/WE-REM/actions/workflows/ci.yml)
