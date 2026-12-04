@@ -141,7 +141,7 @@ Both self-checks run on an in-memory database and never touch your data or the n
 
 They need no secrets. A newer push cancels the older run on the same branch.
 
-**Dependency updates** ([`.github/dependabot.yml`](.github/dependabot.yml)): weekly PRs for backend, frontend and GitHub Actions. Minor and patch updates are grouped, and CI tests each PR.
+**Dependency updates**: no scheduled update PRs. Turn on **Settings → Code security → Dependabot alerts** and **Dependabot security updates** so GitHub opens a PR only when a dependency has a known vulnerability. Catch up on other updates now and then with `npm outdated` in `backend/` and `frontend/`.
 
 **Deploys** (`render.yaml`): Render deploys `main` only after CI passes (`autoDeployTrigger: checksPass`). It restarts the app if `/api/health` fails.
 
